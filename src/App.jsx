@@ -846,21 +846,55 @@ export default function LavanderiaApp() {
     checkTrial();
   }, []);
 
-  const loadData = async () => {
-    const [o, e, c, oi, ab, adv, ag, dom, cb, pd, dl, cdl, cfg, dol] = await Promise.all([db.get("orders"), db.get("expenses"), db.get("clients"), db.get("order_items"), db.get("abonos"), db.get("employee_advances"), db.get("agencies"), db.get("domiciliarios"), db.get("caja_base"), db.get("partial_deliveries"), db.get("donations_losses"), db.get("cash_drawer_log"), db.get("config"), db.get("deleted_orders_log")]);
+  // Carga de datos con VENTANA: solo los últimos N meses (+ las órdenes viejas que sigan sin entregar), para no gastar la cuota de "Salida" de Supabase.
+  // loadData(true) descarga el historial completo (botón "Cargar historial completo" o cuando una búsqueda no encuentra nada).
+  const [mesesCarga, setMesesCarga] = useState(() => { try { const n = Number(localStorage.getItem("mesesCarga")); return n >= 0 && n <= 60 && localStorage.getItem("mesesCarga") !== null ? n : 4; } catch { return 4; } }); // 0 = todo
+  const [historialCompleto, setHistorialCompleto] = useState(false);
+  const [cargandoHistorial, setCargandoHistorial] = useState(false);
+  const loadData = async (full = false) => {
+    const todo = full || !mesesCarga;
+    const iso = new Date(Date.now() - Math.max(1, mesesCarga) * 30.5 * 24 * 3600 * 1000).toISOString();
+    const fw = todo ? "" : `&created_at=gte.${encodeURIComponent(iso)}`;
+    const getVentana = async (table) => { let r = await db.get(table, fw); if (!Array.isArray(r) && fw) r = await db.get(table); return r; };
+    const [o, e, c, adv, ag, dom, cb, dl, cdl, dol] = await Promise.all([
+      db.get("orders", todo ? "" : `&or=(created_at.gte.${encodeURIComponent(iso)},status.neq.entregado)`),
+      getVentana("expenses"), db.get("clients"), getVentana("employee_advances"), db.get("agencies"), db.get("domiciliarios"),
+      getVentana("caja_base"), getVentana("donations_losses"), getVentana("cash_drawer_log"), getVentana("deleted_orders_log"),
+    ]);
+    let oi = [], ab = [], pd = [];
+    if (Array.isArray(o)) {
+      [oi, ab, pd] = await Promise.all([getVentana("order_items"), getVentana("abonos"), getVentana("partial_deliveries")]);
+      if (!todo && Array.isArray(oi) && Array.isArray(ab) && Array.isArray(pd)) {
+        // órdenes viejas todavía pendientes: traer también sus prendas, abonos y entregas parciales
+        const viejas = o.filter(x => String(x.created_at || "") < iso).map(x => x.id);
+        for (let k = 0; k < viejas.length; k += 80) {
+          const lista = `&order_id=in.(${viejas.slice(k, k + 80).join(",")})`;
+          const [a1, a2, a3] = await Promise.all([db.get("order_items", lista), db.get("abonos", lista), db.get("partial_deliveries", lista)]);
+          const uniq = (base, extra) => { if (!Array.isArray(extra)) return base; const m = new Map(base.map(x => [x.id, x])); extra.forEach(x => m.set(x.id, x)); return [...m.values()]; };
+          oi = uniq(oi, a1); ab = uniq(ab, a2); pd = uniq(pd, a3);
+        }
+      }
+    }
     if (Array.isArray(o)) setOrders(o);
     if (Array.isArray(e)) setExpenses(e);
     if (Array.isArray(c)) setClients(c);
-    if (Array.isArray(oi)) { const grouped = {}; oi.forEach(item => { if (!grouped[item.order_id]) grouped[item.order_id] = []; grouped[item.order_id].push(item); }); setOrderItems(grouped); }
-    if (Array.isArray(ab)) setAbonos(ab);
+    if (Array.isArray(o) && Array.isArray(oi)) { const grouped = {}; oi.forEach(item => { if (!grouped[item.order_id]) grouped[item.order_id] = []; grouped[item.order_id].push(item); }); setOrderItems(grouped); }
+    if (Array.isArray(o) && Array.isArray(ab)) setAbonos(ab);
     if (Array.isArray(adv)) setAdvances(adv);
     if (Array.isArray(ag)) setAgencies(ag);
     if (Array.isArray(dom)) setDomiciliarios(dom);
     if (Array.isArray(cb)) setCajaBaseList(cb);
-    if (Array.isArray(pd)) setPartialDeliveries(pd);
+    if (Array.isArray(o) && Array.isArray(pd)) setPartialDeliveries(pd);
     if (Array.isArray(dl)) setDonationsLosses(dl);
     if (Array.isArray(cdl)) setCashDrawerLog(cdl);
     if (Array.isArray(dol)) setDeletedOrdersLog(dol);
+    if (Array.isArray(o)) setHistorialCompleto(todo);
+    // Configuración: el logo (pesado) solo se baja si este computador todavía no lo tiene
+    let cfg = await db.get("config", "&key=neq.negocioLogo");
+    if (Array.isArray(cfg)) {
+      let tieneLogo = false; try { tieneLogo = !!localStorage.getItem("negocioLogo"); } catch {}
+      if (!tieneLogo) { const lg = await db.get("config", "&key=eq.negocioLogo"); if (Array.isArray(lg)) cfg = cfg.concat(lg); }
+    }
     if (Array.isArray(cfg)) {
       const cmap = {};
       cfg.forEach(row => { cmap[row.key] = row.value; });
@@ -879,6 +913,35 @@ export default function LavanderiaApp() {
       applyStr("negocioPais", setNegocioPais);
       applyStr("negocioLogo", setNegocioLogo);
     }
+    return { orders: Array.isArray(o) ? o : [] };
+  };
+  const cargarHistorialCompleto = async () => {
+    if (cargandoHistorial) return;
+    setCargandoHistorial(true);
+    try { await loadData(true); } finally { setCargandoHistorial(false); }
+  };
+  // Recarga LIGERA (después de guardar una orden): solo trae lo de los últimos 3 días y lo mezcla con lo que ya hay.
+  // Antes se descargaban TODAS las tablas completas en cada orden guardada, y eso agotó la cuota de "Salida" de Supabase.
+  const loadDataLigero = async () => {
+    try {
+      const desde = new Date(Date.now() - 3*24*3600*1000).toISOString();
+      const f = `&created_at=gte.${encodeURIComponent(desde)}`;
+      const [o, ab, c, pd] = await Promise.all([db.get("orders", f), db.get("abonos", f), db.get("clients", f), db.get("partial_deliveries", f)]);
+      if (!Array.isArray(o)) { return; }
+      const mezclar = (prev, nuevos) => { const m = new Map(prev.map(x => [x.id, x])); nuevos.forEach(x => m.set(x.id, x)); return [...m.values()].sort((a, b) => String(b.created_at||"").localeCompare(String(a.created_at||""))); };
+      setOrders(prev => mezclar(prev, o));
+      if (Array.isArray(ab)) setAbonos(prev => mezclar(prev, ab));
+      if (Array.isArray(c)) setClients(prev => mezclar(prev, c));
+      if (Array.isArray(pd)) setPartialDeliveries(prev => mezclar(prev, pd));
+      if (o.length) {
+        const ids = o.map(x => x.id).filter(id => !String(id).startsWith("offline-"));
+        for (let i = 0; i < ids.length; i += 80) {
+          const chunk = ids.slice(i, i + 80);
+          const oi = await db.get("order_items", `&order_id=in.(${chunk.join(",")})`);
+          if (Array.isArray(oi)) { const g = {}; oi.forEach(it => { (g[it.order_id] = g[it.order_id] || []).push(it); }); setOrderItems(prev => ({ ...prev, ...g })); }
+        }
+      }
+    } catch {}
   };
   const mainContentRef = useRef(null);
   const firstGarmentInputRef = useRef(null);
@@ -1246,7 +1309,7 @@ export default function LavanderiaApp() {
     setNewOrder({ ...emptyOrder, delivery_date: getDeliveryDefault() }); lastAutoNotesRef.current = "";
     setItems([{ ...emptyItem, price: precioDefaults[emptyItem.garment_type] || "" }]);
     setSaving(false);
-    if (!result.offline) loadData();
+    if (!result.offline) loadDataLigero();
     if (result.ok) {
       const imap = result.offline ? result.itemsMap : { [result.order.id]: savedItems.map((it,i) => ({ ...it, color: (it.colors||[]).join(", "), id: i, order_id: result.order.id })) };
       setSavedOrder({ order: result.order, itemsMap: imap });
@@ -1399,10 +1462,18 @@ export default function LavanderiaApp() {
     await db.delete("orders", id);
   };
 
-  const searchEntrega = () => {
+  const searchEntrega = async () => {
     const q = fixScan(entregaSearch.trim()).toLowerCase(); if (!q) return;
-    const byOrder = findOrderByNum(orders, q);
-    const results = byOrder ? [byOrder] : orders.filter(o => o.phone?.toLowerCase().includes(q));
+    let base = orders;
+    let byOrder = findOrderByNum(base, q);
+    let results = byOrder ? [byOrder] : base.filter(o => o.phone?.toLowerCase().includes(q));
+    if (results.length === 0 && !historialCompleto && navigator.onLine) {
+      // no está en los últimos meses cargados: se busca en todo el historial (solo cuando hay un fallo)
+      setCargandoHistorial(true);
+      let fresh = null;
+      try { const r = await loadData(true); fresh = r && r.orders; } catch {} finally { setCargandoHistorial(false); }
+      if (Array.isArray(fresh) && fresh.length) { base = fresh; byOrder = findOrderByNum(base, q); results = byOrder ? [byOrder] : base.filter(o => o.phone?.toLowerCase().includes(q)); }
+    }
     setEntregaResults(results);
     setEntregaResult(null); setEntregaConfirmed(false); setEntregaSinRecibo(false); setEntregaPayment("");
     setShowParcialForm(false); setParcialQtys({}); setParcialConfirmedInfo(null); setParcialPayment(""); setParcialPago("");
@@ -2649,7 +2720,7 @@ export default function LavanderiaApp() {
       const orderId = res[0].id;
       await db.post("order_items", { order_id: orderId, garment_type: newManualOrder.garment_desc || "Prenda manual", quantity: 1, price, color: "", service: "lavado_normal", delivered_qty: newManualOrder.already_delivered ? 1 : 0 });
       setOrders(prev => [...prev, res[0]]);
-      await loadData();
+      await loadDataLigero();
       alert(`✅ Orden ${num} creada correctamente.`);
       setNewManualOrder({ order_number: "", client_name: "", phone: "", garment_desc: "", price: "", date: today, already_delivered: false, delivered_at: today, payment_method: "efectivo" });
       setShowManualOrder(false);
@@ -2959,6 +3030,12 @@ export default function LavanderiaApp() {
           {/* ORDERS */}
           {tab === "orders" && (
             <div>
+              {!historialCompleto && mesesCarga > 0 && (
+                <div style={{ display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",background:"rgba(79,195,247,0.08)",border:"1px solid rgba(79,195,247,0.25)",borderRadius:10,padding:"8px 14px",marginBottom:12,fontSize:14,color:"var(--text-muted)" }}>
+                  <span>📚 Se muestran los últimos {mesesCarga} meses (y las órdenes viejas sin entregar). Para ver datos más antiguos:</span>
+                  <button onClick={cargarHistorialCompleto} disabled={cargandoHistorial} style={{ ...btn, background:"rgba(79,195,247,0.15)",color:"#4FC3F7",padding:"5px 12px",fontSize:14,opacity:cargandoHistorial?0.6:1 }}>{cargandoHistorial ? "Cargando..." : "Cargar historial completo"}</button>
+                </div>
+              )}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, flexWrap: "wrap", gap: 10 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
                   <h2 style={{ margin: 0, fontSize: 25, fontWeight: 800 }}>Órdenes</h2>
@@ -3356,6 +3433,12 @@ export default function LavanderiaApp() {
           {/* CLIENTS */}
           {tab === "clients" && (
             <div>
+              {!historialCompleto && mesesCarga > 0 && (
+                <div style={{ display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",background:"rgba(79,195,247,0.08)",border:"1px solid rgba(79,195,247,0.25)",borderRadius:10,padding:"8px 14px",marginBottom:12,fontSize:14,color:"var(--text-muted)" }}>
+                  <span>📚 Se muestran los últimos {mesesCarga} meses (y las órdenes viejas sin entregar). Para ver datos más antiguos:</span>
+                  <button onClick={cargarHistorialCompleto} disabled={cargandoHistorial} style={{ ...btn, background:"rgba(79,195,247,0.15)",color:"#4FC3F7",padding:"5px 12px",fontSize:14,opacity:cargandoHistorial?0.6:1 }}>{cargandoHistorial ? "Cargando..." : "Cargar historial completo"}</button>
+                </div>
+              )}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
                 <h2 style={{ margin: 0, fontSize: 25, fontWeight: 800 }}>Clientes</h2>
                 <div style={{ display: "flex", gap: 10 }}>
@@ -3781,6 +3864,12 @@ export default function LavanderiaApp() {
           {/* REPORT */}
           {tab === "report" && (
             <div>
+              {!historialCompleto && mesesCarga > 0 && (
+                <div style={{ display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",background:"rgba(79,195,247,0.08)",border:"1px solid rgba(79,195,247,0.25)",borderRadius:10,padding:"8px 14px",marginBottom:12,fontSize:14,color:"var(--text-muted)" }}>
+                  <span>📚 Se muestran los últimos {mesesCarga} meses (y las órdenes viejas sin entregar). Para ver datos más antiguos:</span>
+                  <button onClick={cargarHistorialCompleto} disabled={cargandoHistorial} style={{ ...btn, background:"rgba(79,195,247,0.15)",color:"#4FC3F7",padding:"5px 12px",fontSize:14,opacity:cargandoHistorial?0.6:1 }}>{cargandoHistorial ? "Cargando..." : "Cargar historial completo"}</button>
+                </div>
+              )}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
                 <h2 style={{ margin: 0, fontSize: 25, fontWeight: 800 }}>Informe del Día</h2>
                 <input type="date" value={filterDate} onChange={e => setFilterDate(e.target.value)} style={{ ...inp, colorScheme: "dark", width: 160 }} />
@@ -5309,6 +5398,11 @@ export default function LavanderiaApp() {
                       <button onClick={() => { const v = Math.min(8, numeroOrdenTamanoLab+1); setNumeroOrdenTamanoLab(v); try { localStorage.setItem("numeroOrdenTamanoLab", String(v)); } catch {} }} disabled={numeroOrdenTamanoLab>=8} style={{ ...btn, width:36,height:36,padding:0,fontSize:18,fontWeight:800,background:"rgba(255,138,101,0.15)",color:"#FF8A65",opacity:numeroOrdenTamanoLab>=8?0.4:1 }}>+</button>
                       <span style={{ fontSize:13,color:"var(--text-dim)" }}>aplica a la 2ª copia al crear la orden (la 1ª es la del cliente)</span>
                     </div>
+                    <label style={{ fontSize: 13, color: "var(--text-muted)", display: "block", marginTop: 14, marginBottom: 4 }}>📚 MESES DE HISTORIAL QUE SE DESCARGAN AL ABRIR EL PROGRAMA (0 = todo; menos meses = menos consumo de Supabase)</label>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+                      <input type="number" min="0" max="60" value={mesesCarga} onChange={e => { const v = Math.max(0, Math.min(60, Number(e.target.value) || 0)); setMesesCarga(v); try { localStorage.setItem("mesesCarga", String(v)); } catch {} }} style={{ ...inp, width: 80, padding: "6px 8px" }} />
+                      <span style={{ fontSize: 13, color: "var(--text-dim)" }}>Se aplica la próxima vez que se abra o se recargue el programa. Las órdenes sin entregar siempre se cargan.</span>
+                    </div>
                     <label style={{ fontSize: 13, color: "var(--text-muted)", display: "block", marginTop: 14, marginBottom: 4 }}>🧮 TAMAÑO DEL TOTAL DE PRENDAS ("No. Piezas") EN EL RECIBO (1 a 8, "=" como estaba)</label>
                     <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
                       <button onClick={() => { const v = Math.max(0, piezasTamano-1); setPiezasTamano(v); try { localStorage.setItem("piezasTamano", String(v)); } catch {} }} disabled={piezasTamano<=0} style={{ ...btn, width:36,height:36,padding:0,fontSize:18,fontWeight:800,background:"rgba(102,187,106,0.15)",color:"#66BB6A" }}>−</button>
@@ -5966,7 +6060,7 @@ export default function LavanderiaApp() {
                           if(existing){await db.patch("clients",existing.id,{total_orders:(existing.total_orders||0)+1});setClients(prev=>prev.map(c=>c.id===existing.id?{...c,total_orders:(c.total_orders||0)+1}:c));}
                           else if(newOrder.client_name){const nc=await db.post("clients",{name:newOrder.client_name,phone:newOrder.phone,email:"",total_orders:1});if(Array.isArray(nc))setClients(prev=>[nc[0],...prev]);}
                         }
-                        await loadData();
+                        await loadDataLigero();
                         const freshOrders=await db.get("orders");
                         const freshOrder=Array.isArray(freshOrders)?freshOrders.find(ord=>ord.id===orderId):null;
                         const freshItems=await db.get("order_items",`&order_id=eq.${orderId}`);
