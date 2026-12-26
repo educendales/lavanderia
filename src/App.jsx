@@ -1,11 +1,19 @@
 import { useState, useEffect, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { openUrl as openExternalTauri } from "@tauri-apps/plugin-opener";
 
 const SUPABASE_URL = process.env.REACT_APP_BASE_URL;
 const SUPABASE_KEY = process.env.REACT_APP_BASE_KEY;
 
 const QZ_CERTIFICATE = "-----BEGIN CERTIFICATE-----\nMIIDxzCCAq+gAwIBAgIUW4qFv2DjwDtoy1YZ0gjJRthPsQ8wDQYJKoZIhvcNAQEL\nBQAwczELMAkGA1UEBhMCQ08xDzANBgNVBAgMBkJvZ290YTEPMA0GA1UEBwwGQm9n\nb3RhMREwDwYDVQQKDAhMYXZhR2VzdDEcMBoGA1UECwwTTGF2YW5kZXJpYXMgU2hh\nZGRhaTERMA8GA1UEAwwITGF2YUdlc3QwHhcNMjYwOTA3MTcyNTEzWhcNMzYwOTA0\nMTcyNTEzWjBzMQswCQYDVQQGEwJDTzEPMA0GA1UECAwGQm9nb3RhMQ8wDQYDVQQH\nDAZCb2dvdGExETAPBgNVBAoMCExhdmFHZXN0MRwwGgYDVQQLDBNMYXZhbmRlcmlh\ncyBTaGFkZGFpMREwDwYDVQQDDAhMYXZhR2VzdDCCASIwDQYJKoZIhvcNAQEBBQAD\nggEPADCCAQoCggEBAL6dr0Pymcx5sfYQEEu+By6NZB+IGx1N5fvqdLhIotN9YL3D\nVYXkEao1vAy2jV5SQKHYzz5E83CkMTvogMetsaCdUOwC9YMmo0cHLUgyCr7EnNBy\nEbOn914T5bC3NCR4rQ348s8V7h+QanKpUs241TaYVw301W9JpXkeU2jPMVrJqqM+\nJ8o7DgIpDWZLuYqTgBN7H7RQxhqLaEZmO9/PUpd4oRMzNpzq4+ESoOQiCp95BmOo\nJe5svK1WXflLvA1q8BPOMoyTBlMWo3A5SamB8UAX/QybAd9pQCT0sUTUISdX7B8t\ntEqsGCeTbjuZUFqlO2gnRPUBiMEOo9wKY+hZ2ysCAwEAAaNTMFEwHQYDVR0OBBYE\nFEo96NpZV63Y1EInwvh2AqofpOJxMB8GA1UdIwQYMBaAFEo96NpZV63Y1EInwvh2\nAqofpOJxMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBADRprd0v\nv1DT6g9f9CuhTiAPTRHsY+NHkEt0uAuAFuwNbqu+SQF+up86YeMPDPWc/jprrgVs\nPDiG9LuuUdr1ZQJoeYyx77BaflGAbvYSoMufpGaasZZcHLVe2CH5AovSHpq2uKIs\nOFpVgGNbmVV4Ib++qmD1XvK33myLU8IobCMgHVg8Cs8xVyDEZB4/3dqdK4ZDo7QA\n6ya0RdzwTucn7XcgJ/kPeOl9Fpkvhxb8GD7VA8bNRL4x1nLXFdqehk31tNSztZkv\nlv4+sfYXeRQhiwluNv2F8jBcAsXCwFB48Sg+58D1PwDifXN4dSXeFWlNNoKGxU+g\nNY+75B00ilCQ8Ts=\n-----END CERTIFICATE-----\n";
 
-const db = {
+// Motor de datos: hoy solo existe el de Supabase (nube). Cuando armemos la
+// versión de escritorio con Tauri + SQLite, "localBackend" se completa con
+// comandos Tauri (invoke) y la app entera cambia de motor sola, sin tocar
+// ninguna pantalla — todas llaman a "db.algo(...)", nunca a un motor directo.
+const RUNS_IN_TAURI = typeof window !== "undefined" && !!window.__TAURI_INTERNALS__;
+
+const supabaseBackend = {
   async get(table, params = "") {
     let allRows = [];
     let from = 0;
@@ -58,8 +66,77 @@ const db = {
       method: "DELETE",
       headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
     });
+  },
+  // Borra TODAS las filas de una tabla (usado por Cero KM y "eliminar todos los clientes")
+  async deleteAll(table) {
+    await fetch(`${SUPABASE_URL}/rest/v1/${table}?id=neq.00000000-0000-0000-0000-000000000000`, {
+      method: "DELETE",
+      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
+    });
+  },
+  // Llama a una función RPC de Postgres (reset_order_seq, set_order_seq, etc.)
+  async rpc(fn, body = {}) {
+    await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+      method: "POST",
+      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+  },
+  // Lee un valor de la tabla config (clave-valor)
+  async getConfig(key) {
+    try {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/config?key=eq.${key}&select=value`, {
+        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
+      });
+      const data = await res.json();
+      return data[0]?.value ?? null;
+    } catch { return null; }
+  },
+  // Escribe un valor en la tabla config (clave-valor)
+  async setConfig(key, value) {
+    await fetch(`${SUPABASE_URL}/rest/v1/config?key=eq.${key}`, {
+      method: "PATCH",
+      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ value })
+    });
   }
 };
+
+// Motor local (SQLite dentro del PC, vía Tauri). Cada método le habla a un
+// comando Rust (src-tauri/src/main.rs) que guarda todo en un archivo SQLite
+// local — sin internet, sin Supabase. Misma forma de devolver datos que
+// supabaseBackend, para que el resto de la app no note la diferencia.
+const localBackend = {
+  async get(table, params = "") {
+    return await invoke("db_get", { collection: table, params });
+  },
+  async post(table, body) {
+    return await invoke("db_post", { collection: table, body });
+  },
+  async patch(table, id, body) {
+    return await invoke("db_patch", { collection: table, id, body });
+  },
+  async delete(table, id) {
+    await invoke("db_delete", { collection: table, id });
+  },
+  async deleteBy(table, column, value) {
+    await invoke("db_delete_by", { collection: table, column, value: String(value) });
+  },
+  async deleteAll(table) {
+    await invoke("db_delete_all", { collection: table });
+  },
+  async rpc(fn, body = {}) {
+    await invoke("db_rpc", { fnName: fn, body });
+  },
+  async getConfig(key) {
+    return await invoke("db_get_config", { key });
+  },
+  async setConfig(key, value) {
+    await invoke("db_set_config", { key, value: String(value) });
+  }
+};
+
+const db = RUNS_IN_TAURI ? localBackend : supabaseBackend;
 
 const DEFAULT_GARMENT_TYPES = ["Camisa","Pantalón","Vestido","Sábana","Toalla","Chaqueta","Ropa interior","Calcetines","Cortina","Cubrelecho","Falda","Blusa","Shorts","Chompa","Otro"];
 const DEFAULT_COLORS = ["Blanco","Negro","Gris","Rojo","Azul","Azul marino","Azul cielo","Verde","Verde oliva","Amarillo","Naranja","Morado","Rosa","Rosado","Café","Beige","Crema","Vino","Turquesa","Celeste","Plateado","Dorado","Multicolor","Estampado"];
@@ -132,38 +209,9 @@ const today = getToday();
 const emptyOrder = { client_name: "", phone: "", status: "listo", notes: "", delivery_date: getDeliveryDefault(), agencia_id: null, agencia_name: "", domiciliario_id: null, a_domicilio: false, address: "", paid_at_intake: false, payment_method: null, abono_amount: "", abono_method: "efectivo" };
 // Número de orden como se ve en recibos: las normales sin la "S" ni ceros al inicio (S070266 -> 70266); agencias (A) y domicilios (D) conservan su letra.
 // true = recibos sin "S" ni ceros (versión LUIS). false = como Shaddai/Ricardo (número completo grande, "Factura No." sin letra).
-// ---- Firma de QZ Tray SIN internet ----
-// Normalmente la firma la hace el servidor (/api/sign-message). Sin internet eso falla y QZ Tray no imprime.
-// Si en este computador se guardó la llave (Configuración > "Firma de impresión sin internet"), se firma aquí mismo.
-const qzLlaveLocal = () => { try { return localStorage.getItem("qzLocalKey") || ""; } catch { return ""; } };
-const qzDerLen = (n) => { if (n < 0x80) return [n]; const b = []; let l = n; while (l > 0) { b.unshift(l & 0xff); l >>= 8; } return [0x80 | b.length, ...b]; };
-const qzPkcs1ToPkcs8 = (d) => {
-  const alg = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
-  const oct = [0x04, ...qzDerLen(d.length), ...d];
-  const body = [0x02, 0x01, 0x00, ...alg, ...oct];
-  return new Uint8Array([0x30, ...qzDerLen(body.length), ...body]);
-};
-const qzFirmarLocal = async (toSign) => {
-  const pem = qzLlaveLocal().replace(/\\n/g, "\n");
-  const m = pem.match(/-----BEGIN (RSA )?PRIVATE KEY-----([\s\S]*?)-----END (RSA )?PRIVATE KEY-----/);
-  if (!m) throw new Error("no hay llave local");
-  let der = Uint8Array.from(atob(m[2].replace(/\s+/g, "")), c => c.charCodeAt(0));
-  if (m[1]) der = qzPkcs1ToPkcs8(der); // "BEGIN RSA PRIVATE KEY" (PKCS#1)
-  const key = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-512" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(toSign));
-  let bin = ""; new Uint8Array(sig).forEach(b => { bin += String.fromCharCode(b); });
-  return btoa(bin);
-};
 // Algunos escáneres mandan el guion "-" como comilla (') cuando el teclado de Windows está en español.
 // Aquí se corrige: una comilla entre dos números se vuelve guion (ej. OFF0912'002 -> OFF0912-002).
 const fixScan = (c) => String(c || "").replace(/(\d)['´`‘’](?=\d)/g, "$1-");
-// Calidad de las fotos de evidencia: 0 económica (como antes) · 1 media · 2 alta
-// auto/puente = lado largo (px) de la foto automática (webcam / cámara de seguridad) · qa = calidad JPG · man/qm = foto manual · w,h = resolución pedida a la webcam
-const CALIDADES_FOTO = [
-  { nombre: "Económica", kb: "~20 KB", auto: 480, puente: 720, qa: 0.55, man: 1280, qm: 0.7, w: 640, h: 480, espera: 700 },
-  { nombre: "Media", kb: "~70-100 KB", auto: 1024, puente: 1280, qa: 0.75, man: 1280, qm: 0.82, w: 1280, h: 720, espera: 1200 },
-  { nombre: "Alta", kb: "~200-300 KB", auto: 1280, puente: 1920, qa: 0.82, man: 1920, qm: 0.9, w: 1920, h: 1080, espera: 1500 },
-];
 const NUMERO_SIN_S_NI_CEROS = false;
 const shownOrderNum = (n) => NUMERO_SIN_S_NI_CEROS ? String(n || "").replace(/^S0*(?=\d)/i, "") : String(n || "");
 const factOrderNum = (n) => NUMERO_SIN_S_NI_CEROS ? shownOrderNum(n) : String(n || "").replace(/^[A-Za-z]/, "");
@@ -189,11 +237,17 @@ export default function LavanderiaApp() {
   const [user, setUser] = useState(null);
   const [licenciaOk, setLicenciaOk] = useState(null);
   const [trialExpiresAt, setTrialExpiresAt] = useState(null);
+  const [licenseInfo, setLicenseInfo] = useState(null); // solo versión de escritorio (Tauri)
+  const [licCode, setLicCode] = useState("");
+  const [licDays, setLicDays] = useState(15);
+  const [licBusy, setLicBusy] = useState(false);
   const [qzReady, setQzReady] = useState(false);
   const [employees, setEmployees] = useState([]);
   const [selectedEmp, setSelectedEmp] = useState(null);
   const [pin, setPin] = useState("");
   const [pinError, setPinError] = useState(false);
+  const [firstEmpName, setFirstEmpName] = useState("");
+  const [firstEmpPin, setFirstEmpPin] = useState("");
   const [tab, setTab] = useState("dashboard");
   const [orders, setOrders] = useState([]);
   const [orderItems, setOrderItems] = useState({});
@@ -212,13 +266,9 @@ export default function LavanderiaApp() {
   const [carpetaLocalNombre, setCarpetaLocalNombre] = useState(() => { try { return localStorage.getItem("carpetaLocalNombre") || ""; } catch { return ""; } });
   const [limpiandoEvidencia, setLimpiandoEvidencia] = useState(false);
   // Foto automática de quien deja y quien retira la ropa (por computador). Luis la trae activada.
-  const [calidadFoto, setCalidadFoto] = useState(() => { try { const n = localStorage.getItem("calidadFoto"); return n !== null && Number(n) >= 0 && Number(n) <= 2 ? Number(n) : 1; } catch { return 1; } });
-  const QF = CALIDADES_FOTO[calidadFoto] || CALIDADES_FOTO[1];
   const [fotoAuto, setFotoAuto] = useState(() => { try { const v = localStorage.getItem("fotoAuto"); return v === null ? NUMERO_SIN_S_NI_CEROS : v === "true"; } catch { return NUMERO_SIN_S_NI_CEROS; } });
   const [diasFotoAuto, setDiasFotoAuto] = useState(() => { try { return Number(localStorage.getItem("diasFotoAuto")) || 120; } catch { return 120; } });
   const fotoAutoAvisoRef = useRef(false);
-  const [llaveLocalOk, setLlaveLocalOk] = useState(() => !!qzLlaveLocal());
-  const [llaveTexto, setLlaveTexto] = useState("");
   // De dónde sale la foto automática: "webcam" (cámara del computador) o "puente" (cámara de seguridad vía programa puente local)
   const [fotoFuente, setFotoFuente] = useState(() => { try { return localStorage.getItem("fotoFuente") === "puente" ? "puente" : "webcam"; } catch { return "webcam"; } });
   const [fotoPuenteUrl, setFotoPuenteUrl] = useState(() => { try { return localStorage.getItem("fotoPuenteUrl") || "http://127.0.0.1:8765/foto"; } catch { return "http://127.0.0.1:8765/foto"; } });
@@ -285,7 +335,6 @@ export default function LavanderiaApp() {
   const [showParcialForm, setShowParcialForm] = useState(false);
   const [parcialQtys, setParcialQtys] = useState({});
   const [parcialPayment, setParcialPayment] = useState("");
-  const [parcialPago, setParcialPago] = useState(""); // lo que el cliente paga ahora ("" = el valor de las prendas que se lleva)
   const [parcialDate, setParcialDate] = useState(today);
   const [parcialConfirmedInfo, setParcialConfirmedInfo] = useState(null);
   const [savingParcial, setSavingParcial] = useState(false);
@@ -315,6 +364,10 @@ export default function LavanderiaApp() {
   const [passwordPrompt, setPasswordPrompt] = useState(null);
   const [passwordPromptValue, setPasswordPromptValue] = useState("");
   const [showManualOrder, setShowManualOrder] = useState(false);
+  // Importar órdenes desde CSV (migración desde cuaderno / otro programa)
+  const [importData, setImportData] = useState(null); // { fileName, rows, stats }
+  const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState("");
   const [newManualOrder, setNewManualOrder] = useState({ order_number: "", client_name: "", phone: "", garment_desc: "", price: "", date: today, already_delivered: false, delivered_at: today, payment_method: "efectivo" });
   const [savingManualOrder, setSavingManualOrder] = useState(false);
   const [markPaidMethod, setMarkPaidMethod] = useState("efectivo");
@@ -417,9 +470,6 @@ export default function LavanderiaApp() {
   const [numeroOrdenTamanoLab, setNumeroOrdenTamanoLab] = useState(() => { try { const n = Number(localStorage.getItem("numeroOrdenTamanoLab")); return n >= 0 && n <= 8 && localStorage.getItem("numeroOrdenTamanoLab") !== null ? n : (NUMERO_SIN_S_NI_CEROS ? 4 : 0); } catch { return NUMERO_SIN_S_NI_CEROS ? 4 : 0; } }); // 0 = igual que la copia del cliente
   // Orden de los campos al digitar prendas: false = Prenda, Cant., Precio, Colores · true = Cant., Prenda, Color, Valor
   const [ordenCantPrimero, setOrdenCantPrimero] = useState(() => { try { const v = localStorage.getItem("ordenCantPrimero"); return v === null ? NUMERO_SIN_S_NI_CEROS : v === "true"; } catch { return NUMERO_SIN_S_NI_CEROS; } });
-  // Tamaño de "No. Piezas" y de "Obs:" en el recibo: 0 = como estaba (normal / letra pequeña), 1 a 8 = más grande
-  const [piezasTamano, setPiezasTamano] = useState(() => { try { const n = Number(localStorage.getItem("piezasTamano")); return n >= 0 && n <= 8 ? n : 0; } catch { return 0; } });
-  const [obsTamano, setObsTamano] = useState(() => { try { const n = Number(localStorage.getItem("obsTamano")); return n >= 0 && n <= 8 ? n : 0; } catch { return 0; } });
   const [numeroOrdenCuadro, setNumeroOrdenCuadro] = useState(() => { try { return localStorage.getItem("numeroOrdenCuadro") !== "false"; } catch { return true; } });
   const [nombreTelTamano, setNombreTelTamano] = useState(() => {
     try {
@@ -462,8 +512,7 @@ export default function LavanderiaApp() {
         const sigueListo = ordenActual && ordenActual.status === "listo";
         if (sigueListo) {
           const msg = getRandomWaMensaje(o.client_name, shownOrderNum(o.order_number));
-          window.open(getWhatsAppUrl(negocioPais + (o.phone||"").replace(/[^0-9]/g,""), msg), "lavagest_whatsapp");
-          marcarRecordatorio(ordenActual);
+          openExternal(getWhatsAppUrl(negocioPais + (o.phone||"").replace(/[^0-9]/g,""), msg));
         } else {
           omitidos++;
         }
@@ -490,14 +539,17 @@ export default function LavanderiaApp() {
   const [mensajeTemporadaDecoracion, setMensajeTemporadaDecoracion] = useState(() => { try { return localStorage.getItem("mensajeTemporadaDecoracion") || "ninguna"; } catch { return "ninguna"; } });
   const [reciboLegal, setReciboLegal] = useState(() => { try { return localStorage.getItem("reciboLegal") || "CONTRATO DE SERVICIO ENTRE LA EMPRESA Y EL CLIENTE. Para entregar el trabajo exigimos este recibo. La empresa no sera responsable por perdida o dano cuando este se deba a fuerza mayor o caso fortuito (robo, incendio, etc), hecho de un tercero, uso indebido de la prenda, o ausencia o inobservancia de instrucciones de cuidado. Pasados 30 dias de la fecha de este recibo cesa la responsabilidad de la empresa sobre las prendas no reclamadas. NO respondemos por objetos como dinero, joyas y demas dejados en los vestidos, ni por telas, panos o colores afectados por procesos anteriores a este servicio (encogimiento, decoloracion previa). En caso de perdida o dano imputable a la lavanderia, se indemnizara el valor razonable de la prenda declarado por el cliente al momento de la entrega, descontando un porcentaje por desgaste segun su antiguedad. Se recomienda declarar el valor de prendas especiales o de alto costo al momento de dejarlas."; } catch { return ""; } });
 
+  // window.open() no abre nada dentro de la ventana de Tauri (no hay navegador
+  // detrás) — en la app de escritorio hay que pedirle a Windows que abra el
+  // enlace en el navegador predeterminado del usuario.
+  const openExternal = (url) => {
+    if (RUNS_IN_TAURI) { openExternalTauri(url); return; }
+    window.open(url, "lavagest_whatsapp");
+  };
+
   const getClave = async () => {
-    try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/config?key=eq.admin_clave&select=value`, {
-        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
-      });
-      const data = await res.json();
-      return data[0]?.value || "9621";
-    } catch { return "9621"; }
+    const value = await db.getConfig("admin_clave");
+    return value || "9621";
   };
 
   const askClave = (message) => {
@@ -572,11 +624,7 @@ export default function LavanderiaApp() {
     const pwd = await askClave("Clave para reiniciar contador:");
     if (pwd !== clave) { if (pwd !== null) alert("❌ Clave incorrecta"); return; }
     if (!window.confirm("¿Reiniciar el contador de recibos a S0001? Esto no afecta las órdenes existentes.")) return;
-    await fetch(`${SUPABASE_URL}/rest/v1/rpc/reset_order_seq`, {
-      method: "POST",
-      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({})
-    });
+    await db.rpc("reset_order_seq");
     alert("✅ Contador reiniciado. La próxima orden será S0001.");
   };
 
@@ -586,10 +634,7 @@ export default function LavanderiaApp() {
     if (pwd !== clave) { if (pwd !== null) alert("❌ Clave incorrecta"); return; }
     if (!window.confirm("⚠️ ¿Eliminar TODOS los clientes? Esta acción no se puede deshacer.")) return;
     if (!window.confirm("¿Estás seguro? Se borrarán todos los clientes registrados.")) return;
-    await fetch(`${SUPABASE_URL}/rest/v1/clients?id=neq.00000000-0000-0000-0000-000000000000`, {
-      method: "DELETE",
-      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
-    });
+    await db.deleteAll("clients");
     setClients([]);
     alert("✅ Todos los clientes han sido eliminados.");
   };
@@ -602,12 +647,7 @@ export default function LavanderiaApp() {
     const confirmText = prompt('Para confirmar, escribe exactamente: BORRAR TODO');
     if (confirmText !== "BORRAR TODO") { alert("❌ Texto de confirmación incorrecto. No se borró nada."); return; }
 
-    const wipeTable = async (table) => {
-      await fetch(`${SUPABASE_URL}/rest/v1/${table}?id=neq.00000000-0000-0000-0000-000000000000`, {
-        method: "DELETE",
-        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
-      });
-    };
+    const wipeTable = async (table) => { await db.deleteAll(table); };
 
     try {
       // Borrar primero las tablas "hijas" que dependen de orders
@@ -769,17 +809,13 @@ export default function LavanderiaApp() {
     window.qz.security.setCertificatePromise((resolve) => resolve(QZ_CERTIFICATE));
     window.qz.security.setSignatureAlgorithm("SHA512");
     window.qz.security.setSignaturePromise((toSign) => (resolve, reject) => {
-      // 1) Si este computador tiene la llave guardada, firma aquí mismo (funciona con o sin internet).
-      // 2) Si no, o si falla, pide la firma al servidor (necesita internet).
-      const delServidor = () => {
-        const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 6000);
-        fetch("/api/sign-message?request=" + encodeURIComponent(toSign), { cache: "no-store", signal: ctrl.signal })
-          .then((r) => r.ok ? r.text().then(resolve) : r.text().then(reject))
-          .catch(reject)
-          .finally(() => clearTimeout(t));
-      };
-      if (qzLlaveLocal()) qzFirmarLocal(toSign).then(resolve).catch(delServidor);
-      else delServidor();
+      if (RUNS_IN_TAURI) {
+        invoke("sign_message", { request: toSign }).then(resolve).catch(reject);
+        return;
+      }
+      fetch("/api/sign-message?request=" + encodeURIComponent(toSign), { cache: "no-store" })
+        .then((r) => r.ok ? r.text().then(resolve) : r.text().then(reject))
+        .catch(reject);
     });
   }, [qzReady]);
 
@@ -815,11 +851,7 @@ export default function LavanderiaApp() {
   useEffect(() => {
     const checkLicencia = async () => {
       try {
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/config?key=eq.dominio_autorizado&select=value`, {
-          headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
-        });
-        const data = await res.json();
-        const dominio = data[0]?.value || "";
+        const dominio = (await db.getConfig("dominio_autorizado")) || "";
         const actual = window.location.hostname;
         // Allow exact match, localhost, or any vercel preview URL containing the project name
         const projectName = dominio.replace(".vercel.app", "");
@@ -832,69 +864,55 @@ export default function LavanderiaApp() {
     checkLicencia();
   }, []);
 
+  const refreshLicense = async () => {
+    try {
+      const info = await invoke("license_status");
+      setLicenseInfo(info);
+      setTrialExpiresAt(info.licensed ? null : (info.trial_expires_at || null));
+    } catch { setLicenseInfo(null); }
+  };
+  const licenseAction = async (action) => {
+    if (!licCode.trim()) { alert("Escribe el código del proveedor."); return; }
+    setLicBusy(true);
+    try {
+      const msg = await invoke("license_manage", { code: licCode, action, days: action === "trial" ? Number(licDays) : null });
+      alert(msg);
+      setLicCode("");
+      await refreshLicense();
+    } catch (e) { alert("❌ " + e); }
+    setLicBusy(false);
+  };
   useEffect(() => {
+    if (RUNS_IN_TAURI) {
+      // Versión de escritorio: la licencia la maneja Rust (y se revisa cada 10 min por si la app queda abierta)
+      refreshLicense();
+      const t = setInterval(refreshLicense, 10 * 60 * 1000);
+      return () => clearInterval(t);
+    }
     const checkTrial = async () => {
       try {
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/config?key=eq.trial_expires_at&select=value`, {
-          headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
-        });
-        const data = await res.json();
-        const val = data[0]?.value || "";
+        const val = await db.getConfig("trial_expires_at");
         setTrialExpiresAt(val || null);
       } catch { setTrialExpiresAt(null); }
     };
     checkTrial();
   }, []);
 
-  // Carga de datos con VENTANA: solo los últimos N meses (+ las órdenes viejas que sigan sin entregar), para no gastar la cuota de "Salida" de Supabase.
-  // loadData(true) descarga el historial completo (botón "Cargar historial completo" o cuando una búsqueda no encuentra nada).
-  const [mesesCarga, setMesesCarga] = useState(() => { try { const n = Number(localStorage.getItem("mesesCarga")); return n >= 0 && n <= 60 && localStorage.getItem("mesesCarga") !== null ? n : 4; } catch { return 4; } }); // 0 = todo
-  const [historialCompleto, setHistorialCompleto] = useState(false);
-  const [cargandoHistorial, setCargandoHistorial] = useState(false);
-  const loadData = async (full = false) => {
-    const todo = full || !mesesCarga;
-    const iso = new Date(Date.now() - Math.max(1, mesesCarga) * 30.5 * 24 * 3600 * 1000).toISOString();
-    const fw = todo ? "" : `&created_at=gte.${encodeURIComponent(iso)}`;
-    const getVentana = async (table) => { let r = await db.get(table, fw); if (!Array.isArray(r) && fw) r = await db.get(table); return r; };
-    const [o, e, c, adv, ag, dom, cb, dl, cdl, dol] = await Promise.all([
-      db.get("orders", todo ? "" : `&or=(created_at.gte.${encodeURIComponent(iso)},status.neq.entregado)`),
-      getVentana("expenses"), db.get("clients"), getVentana("employee_advances"), db.get("agencies"), db.get("domiciliarios"),
-      getVentana("caja_base"), getVentana("donations_losses"), getVentana("cash_drawer_log"), getVentana("deleted_orders_log"),
-    ]);
-    let oi = [], ab = [], pd = [];
-    if (Array.isArray(o)) {
-      [oi, ab, pd] = await Promise.all([getVentana("order_items"), getVentana("abonos"), getVentana("partial_deliveries")]);
-      if (!todo && Array.isArray(oi) && Array.isArray(ab) && Array.isArray(pd)) {
-        // órdenes viejas todavía pendientes: traer también sus prendas, abonos y entregas parciales
-        const viejas = o.filter(x => String(x.created_at || "") < iso).map(x => x.id);
-        for (let k = 0; k < viejas.length; k += 80) {
-          const lista = `&order_id=in.(${viejas.slice(k, k + 80).join(",")})`;
-          const [a1, a2, a3] = await Promise.all([db.get("order_items", lista), db.get("abonos", lista), db.get("partial_deliveries", lista)]);
-          const uniq = (base, extra) => { if (!Array.isArray(extra)) return base; const m = new Map(base.map(x => [x.id, x])); extra.forEach(x => m.set(x.id, x)); return [...m.values()]; };
-          oi = uniq(oi, a1); ab = uniq(ab, a2); pd = uniq(pd, a3);
-        }
-      }
-    }
+  const loadData = async () => {
+    const [o, e, c, oi, ab, adv, ag, dom, cb, pd, dl, cdl, cfg, dol] = await Promise.all([db.get("orders"), db.get("expenses"), db.get("clients"), db.get("order_items"), db.get("abonos"), db.get("employee_advances"), db.get("agencies"), db.get("domiciliarios"), db.get("caja_base"), db.get("partial_deliveries"), db.get("donations_losses"), db.get("cash_drawer_log"), db.get("config"), db.get("deleted_orders_log")]);
     if (Array.isArray(o)) setOrders(o);
     if (Array.isArray(e)) setExpenses(e);
     if (Array.isArray(c)) setClients(c);
-    if (Array.isArray(o) && Array.isArray(oi)) { const grouped = {}; oi.forEach(item => { if (!grouped[item.order_id]) grouped[item.order_id] = []; grouped[item.order_id].push(item); }); setOrderItems(grouped); }
-    if (Array.isArray(o) && Array.isArray(ab)) setAbonos(ab);
+    if (Array.isArray(oi)) { const grouped = {}; oi.forEach(item => { if (!grouped[item.order_id]) grouped[item.order_id] = []; grouped[item.order_id].push(item); }); setOrderItems(grouped); }
+    if (Array.isArray(ab)) setAbonos(ab);
     if (Array.isArray(adv)) setAdvances(adv);
     if (Array.isArray(ag)) setAgencies(ag);
     if (Array.isArray(dom)) setDomiciliarios(dom);
     if (Array.isArray(cb)) setCajaBaseList(cb);
-    if (Array.isArray(o) && Array.isArray(pd)) setPartialDeliveries(pd);
+    if (Array.isArray(pd)) setPartialDeliveries(pd);
     if (Array.isArray(dl)) setDonationsLosses(dl);
     if (Array.isArray(cdl)) setCashDrawerLog(cdl);
     if (Array.isArray(dol)) setDeletedOrdersLog(dol);
-    if (Array.isArray(o)) setHistorialCompleto(todo);
-    // Configuración: el logo (pesado) solo se baja si este computador todavía no lo tiene
-    let cfg = await db.get("config", "&key=neq.negocioLogo");
-    if (Array.isArray(cfg)) {
-      let tieneLogo = false; try { tieneLogo = !!localStorage.getItem("negocioLogo"); } catch {}
-      if (!tieneLogo) { const lg = await db.get("config", "&key=eq.negocioLogo"); if (Array.isArray(lg)) cfg = cfg.concat(lg); }
-    }
     if (Array.isArray(cfg)) {
       const cmap = {};
       cfg.forEach(row => { cmap[row.key] = row.value; });
@@ -913,35 +931,6 @@ export default function LavanderiaApp() {
       applyStr("negocioPais", setNegocioPais);
       applyStr("negocioLogo", setNegocioLogo);
     }
-    return { orders: Array.isArray(o) ? o : [] };
-  };
-  const cargarHistorialCompleto = async () => {
-    if (cargandoHistorial) return;
-    setCargandoHistorial(true);
-    try { await loadData(true); } finally { setCargandoHistorial(false); }
-  };
-  // Recarga LIGERA (después de guardar una orden): solo trae lo de los últimos 3 días y lo mezcla con lo que ya hay.
-  // Antes se descargaban TODAS las tablas completas en cada orden guardada, y eso agotó la cuota de "Salida" de Supabase.
-  const loadDataLigero = async () => {
-    try {
-      const desde = new Date(Date.now() - 3*24*3600*1000).toISOString();
-      const f = `&created_at=gte.${encodeURIComponent(desde)}`;
-      const [o, ab, c, pd] = await Promise.all([db.get("orders", f), db.get("abonos", f), db.get("clients", f), db.get("partial_deliveries", f)]);
-      if (!Array.isArray(o)) { return; }
-      const mezclar = (prev, nuevos) => { const m = new Map(prev.map(x => [x.id, x])); nuevos.forEach(x => m.set(x.id, x)); return [...m.values()].sort((a, b) => String(b.created_at||"").localeCompare(String(a.created_at||""))); };
-      setOrders(prev => mezclar(prev, o));
-      if (Array.isArray(ab)) setAbonos(prev => mezclar(prev, ab));
-      if (Array.isArray(c)) setClients(prev => mezclar(prev, c));
-      if (Array.isArray(pd)) setPartialDeliveries(prev => mezclar(prev, pd));
-      if (o.length) {
-        const ids = o.map(x => x.id).filter(id => !String(id).startsWith("offline-"));
-        for (let i = 0; i < ids.length; i += 80) {
-          const chunk = ids.slice(i, i + 80);
-          const oi = await db.get("order_items", `&order_id=in.(${chunk.join(",")})`);
-          if (Array.isArray(oi)) { const g = {}; oi.forEach(it => { (g[it.order_id] = g[it.order_id] || []).push(it); }); setOrderItems(prev => ({ ...prev, ...g })); }
-        }
-      }
-    } catch {}
   };
   const mainContentRef = useRef(null);
   const firstGarmentInputRef = useRef(null);
@@ -1136,6 +1125,16 @@ export default function LavanderiaApp() {
   }, [showInformeDiario, filterDate, cajaBaseList]);
 
   const handleLogin = () => { if (selectedEmp && pin === selectedEmp.pin) { setUser(selectedEmp); setPinError(false); } else { setPinError(true); setPin(""); } };
+  const createFirstEmployee = async () => {
+    if (!firstEmpName.trim() || !firstEmpPin.trim()) { alert("Completa el nombre y el PIN"); return; }
+    const res = await db.post("employees", { name: firstEmpName.trim(), pin: firstEmpPin.trim(), role: "admin", turno: "mañana" });
+    if (Array.isArray(res) && res[0]) {
+      setEmployees([res[0]]);
+      setSelectedEmp(res[0]);
+      setFirstEmpName("");
+      setFirstEmpPin("");
+    }
+  };
   const totalGarments = (its) => its.reduce((s, i) => s + Number(i.quantity) * getPiecesPerUnit(i.garment_type), 0);
   const totalPrice = (its) => its.reduce((s, i) => s + Number(i.price) * Number(i.quantity), 0);
   const buildNotes = (its) => { const lines = its.map(it => { const found = conditions.filter(c => { const k=c.toLowerCase().replace(/\s+/g,"_"); return it[k]; }); const brandFound = shoeBrands.filter(b => { const k="marca_"+b.toLowerCase().replace(/\s+/g,"_"); return it[k]; }); const extraTxt = String(it.obs_extra||"").replace(/\|/g,"/").replace(/\s+/g," ").trim(); if (!found.length && !brandFound.length && !extraTxt) return null; const qty = Number(it.quantity)||1; const brandTxt = brandFound.length ? ` (${brandFound.join(", ")})` : ""; const detail = [found.join(", "), extraTxt].filter(Boolean).join(", "); return `${qty>1?qty+" ":""}${it.garment_type}${brandTxt}${detail?": "+detail:""}`; }).filter(Boolean); return lines.join(" | "); };
@@ -1309,7 +1308,7 @@ export default function LavanderiaApp() {
     setNewOrder({ ...emptyOrder, delivery_date: getDeliveryDefault() }); lastAutoNotesRef.current = "";
     setItems([{ ...emptyItem, price: precioDefaults[emptyItem.garment_type] || "" }]);
     setSaving(false);
-    if (!result.offline) loadDataLigero();
+    if (!result.offline) loadData();
     if (result.ok) {
       const imap = result.offline ? result.itemsMap : { [result.order.id]: savedItems.map((it,i) => ({ ...it, color: (it.colors||[]).join(", "), id: i, order_id: result.order.id })) };
       setSavedOrder({ order: result.order, itemsMap: imap });
@@ -1462,21 +1461,13 @@ export default function LavanderiaApp() {
     await db.delete("orders", id);
   };
 
-  const searchEntrega = async () => {
+  const searchEntrega = () => {
     const q = fixScan(entregaSearch.trim()).toLowerCase(); if (!q) return;
-    let base = orders;
-    let byOrder = findOrderByNum(base, q);
-    let results = byOrder ? [byOrder] : base.filter(o => o.phone?.toLowerCase().includes(q));
-    if (results.length === 0 && !historialCompleto && navigator.onLine) {
-      // no está en los últimos meses cargados: se busca en todo el historial (solo cuando hay un fallo)
-      setCargandoHistorial(true);
-      let fresh = null;
-      try { const r = await loadData(true); fresh = r && r.orders; } catch {} finally { setCargandoHistorial(false); }
-      if (Array.isArray(fresh) && fresh.length) { base = fresh; byOrder = findOrderByNum(base, q); results = byOrder ? [byOrder] : base.filter(o => o.phone?.toLowerCase().includes(q)); }
-    }
+    const byOrder = findOrderByNum(orders, q);
+    const results = byOrder ? [byOrder] : orders.filter(o => o.phone?.toLowerCase().includes(q));
     setEntregaResults(results);
     setEntregaResult(null); setEntregaConfirmed(false); setEntregaSinRecibo(false); setEntregaPayment("");
-    setShowParcialForm(false); setParcialQtys({}); setParcialConfirmedInfo(null); setParcialPayment(""); setParcialPago("");
+    setShowParcialForm(false); setParcialQtys({}); setParcialConfirmedInfo(null); setParcialPayment("");
     setEntregaDate(today); setParcialDate(today); setEntregaMultiDate(today); setEntregaMultiPayment(""); setEntregaMultiSinRecibo(false); setEntregaMultiPaymentByOrder({}); setSelectedEntregas([]);
     const yaSinRecibo = results.filter(o => o.status === "entregado" && o.sin_recibo);
     if (yaSinRecibo.length > 0) {
@@ -1531,9 +1522,7 @@ export default function LavanderiaApp() {
     if (!parcialPayment) { alert("⚠️ Selecciona un método de pago antes de confirmar la entrega parcial."); return; }
     setSavingParcial(true);
     const fotoP = capturarFotoAuto(); // foto de quien retira (entrega parcial)
-    const valorPrendas = seleccionados.reduce((s,x) => s + x.qty*Number(x.it.price), 0);
-    const pagoDigitado = String(parcialPago).replace(/\D/g, "");
-    const amount = pagoDigitado !== "" ? Number(pagoDigitado) : valorPrendas; // lo que el cliente realmente paga ahora
+    const amount = seleccionados.reduce((s,x) => s + x.qty*Number(x.it.price), 0);
     const itemsSummary = seleccionados.map(x => `${x.qty} ${x.it.garment_type}${x.it.color?" "+x.it.color:""}`).join(", ");
 
     const updatedItems = its.map(it => {
@@ -1583,12 +1572,11 @@ export default function LavanderiaApp() {
 
     const pendientes = updatedItems.filter(it => (Number(it.delivered_qty)||0) < Number(it.quantity));
     setParcialConfirmedInfo({
-      itemsSummary, amount, valorPrendas, fullyDelivered,
+      itemsSummary, amount, fullyDelivered,
       pendientesSummary: pendientes.map(it => `${Number(it.quantity)-(Number(it.delivered_qty)||0)} ${it.garment_type}${it.color?" "+it.color:""}`).join(", "),
       saldo: Math.max(0, Number(entregaResult.price) - getAbonado(entregaResult.id) - (getParcialPagado(entregaResult.id)+amount)),
     });
     setParcialQtys({});
-    setParcialPago("");
     setShowParcialForm(false);
     setSavingParcial(false);
     fotoP.then(b => subirFotoAuto(b, "entrega", [entregaResult.order_number]));
@@ -1598,6 +1586,7 @@ export default function LavanderiaApp() {
     const its = (itemsMap || orderItems)[order.id] || [];
     const hora = new Date().toLocaleTimeString('es-CO', {hour:'2-digit',minute:'2-digit'});
     const w = window.open("", "_blank", "width=400,height=800");
+    if (!w) { alert("No se pudo abrir la ventana de impresión. Si estás en la app de escritorio, revisa que QZ Tray esté corriendo y conectado."); return; }
     w.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title></title>
     <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/barcodes/JsBarcode.code128.min.js"><\/script>
     <style>
@@ -1761,7 +1750,7 @@ export default function LavanderiaApp() {
     if (!phone) { alert("⚠️ Esta orden no tiene número de teléfono."); return; }
     await generateReciboImage(o, itemsMap);
     const partes = ["Hola " + o.client_name + ", adjunto su recibo de " + negocioNombre + ".", "Orden: " + shownOrderNum(o.order_number), "Total: $" + Math.round(Number(o.price)), "Entrega: " + (o.delivery_date || ""), "Gracias por preferirnos!"];
-    window.open(getWhatsAppUrl(negocioPais + phone, partes.join(String.fromCharCode(10))), "lavagest_whatsapp");
+    openExternal(getWhatsAppUrl(negocioPais + phone, partes.join(String.fromCharCode(10))));
     if (!String(o.id).startsWith("offline-")) {
       try { await db.patch("orders", o.id, { recibo_enviado: "whatsapp" }); } catch {}
     }
@@ -1769,36 +1758,10 @@ export default function LavanderiaApp() {
     setEntregaResult(prev => prev && prev.id === o.id ? { ...prev, recibo_enviado: "whatsapp" } : prev);
   };
 
-  // Marca de "recordatorio enviado por WhatsApp" (persistente en la orden)
-  const marcarRecordatorio = async (o) => {
-    const actual = ordersRef.current.find(x => x.id === o.id) || o;
-    const cant = (Number(actual.recordatorio_wa_count) || 0) + 1;
-    const cuando = new Date().toISOString();
-    const upd = { recordatorio_wa_at: cuando, recordatorio_wa_count: cant };
-    setOrders(prev => prev.map(ord => ord.id === o.id ? { ...ord, ...upd } : ord));
-    setEntregaResult(prev => prev && prev.id === o.id ? { ...prev, ...upd } : prev);
-    if (String(o.id).startsWith("offline-")) return;
-    try {
-      const r = await db.patch("orders", o.id, upd);
-      if (r && !Array.isArray(r) && !window.__avisoRecordatorioSQL) {
-        window.__avisoRecordatorioSQL = true;
-        alert("⚠️ No se pudo guardar la marca de recordatorio. Falta ejecutar el SQL_recordatorios.sql en Supabase.");
-      }
-    } catch {}
-  };
-  const textoRecordatorio = (o) => {
-    if (!o || !o.recordatorio_wa_at) return "";
-    const d = new Date(o.recordatorio_wa_at);
-    const f = d.toLocaleDateString("es-CO", { day: "2-digit", month: "short" }) + " " + d.toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" });
-    const n = Number(o.recordatorio_wa_count) || 1;
-    return `🔔 Recordatorio enviado ${f}${n > 1 ? ` (${n} veces)` : ""}`;
-  };
-  const yaRecordadoHoy = (o) => !!(o && o.recordatorio_wa_at && new Date(o.recordatorio_wa_at).toDateString() === new Date().toDateString());
-
   const startCamera = async () => {
     setCameraError("");
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: QF.man >= 1920 ? 1920 : 1280 }, height: { ideal: QF.man >= 1920 ? 1080 : 720 } }, audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: true });
       cameraStreamRef.current = stream;
       if (videoElRef.current) { videoElRef.current.srcObject = stream; await videoElRef.current.play().catch(()=>{}); }
     } catch (e) {
@@ -1886,14 +1849,14 @@ export default function LavanderiaApp() {
     if (!videoElRef.current || !canvasElRef.current) return;
     const video = videoElRef.current, canvas = canvasElRef.current;
     // Se reduce a máx. 1280 px del lado largo y se comprime (JPG 0.7): ~70% menos peso que antes
-    const sc = Math.min(1, QF.man / Math.max(video.videoWidth || 1, video.videoHeight || 1));
+    const sc = Math.min(1, 1280 / Math.max(video.videoWidth || 1, video.videoHeight || 1));
     canvas.width = Math.round(video.videoWidth * sc); canvas.height = Math.round(video.videoHeight * sc);
     canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
     canvas.toBlob(blob => {
       if (!blob) return;
       const id = Date.now() + "-" + Math.random();
       setCapturedMedia(prev => [{ id, type: "photo", blob, previewUrl: URL.createObjectURL(blob), orderNumber: "", uploading: false, uploaded: false }, ...prev]);
-    }, "image/jpeg", QF.qm);
+    }, "image/jpeg", 0.7);
   };
   const startRecording = () => {
     if (!cameraStreamRef.current) return;
@@ -1924,7 +1887,7 @@ export default function LavanderiaApp() {
   const discardCapturedMedia = (id) => setCapturedMedia(prev => prev.filter(m => m.id !== id));
   // ---- Foto automática (ingreso / entrega) ----
   const esFotoAuto = (m) => /\/(ingreso|entrega)_/.test(m?.url || "");
-  const etiquetaFotoAuto = (m) => /\/ingreso_/.test(m?.url || "") ? "🧍 Ingreso" : /\/entrega_/.test(m?.url || "") ? "✅ Entrega" : "";
+  const etiquetaFotoAuto = (m) => (m?.evento === "ingreso" || /\/ingreso_/.test(m?.url || "")) ? "🧍 Ingreso" : (m?.evento === "entrega" || /\/entrega_/.test(m?.url || "")) ? "✅ Entrega" : "";
   // Foto desde la cámara de seguridad a través del programa puente (se reduce a 720 px y se comprime)
   const fotoDesdePuente = async () => {
     const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 9000);
@@ -1933,11 +1896,11 @@ export default function LavanderiaApp() {
       if (!r.ok) throw new Error("el puente respondió " + r.status + " (" + (await r.text()).slice(0, 120) + ")");
       const blob = await r.blob();
       const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error("imagen inválida")); im.src = URL.createObjectURL(blob); });
-      const sc = Math.min(1, QF.puente / Math.max(img.width, img.height));
+      const sc = Math.min(1, 720 / Math.max(img.width, img.height));
       const c = document.createElement("canvas"); c.width = Math.round(img.width * sc); c.height = Math.round(img.height * sc);
       c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
       URL.revokeObjectURL(img.src);
-      return await new Promise(res => c.toBlob(b => res(b), "image/jpeg", QF.qa));
+      return await new Promise(res => c.toBlob(b => res(b), "image/jpeg", 0.55));
     } finally { clearTimeout(t); }
   };
   const capturarFotoAuto = async (forzar = false) => {
@@ -1950,21 +1913,29 @@ export default function LavanderiaApp() {
     let stream = null;
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("este navegador no permite usar la cámara");
-      stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: QF.w }, height: { ideal: QF.h }, facingMode: "user" }, audio: false });
+      stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" }, audio: false });
       const v = document.createElement("video"); v.muted = true; v.playsInline = true; v.srcObject = stream;
       await v.play();
-      await new Promise(r => setTimeout(r, QF.espera)); // deja que la cámara ajuste la luz
-      const sc = Math.min(1, QF.auto / Math.max(v.videoWidth || 1, v.videoHeight || 1));
+      await new Promise(r => setTimeout(r, 700)); // deja que la cámara ajuste la luz
+      const sc = Math.min(1, 480 / Math.max(v.videoWidth || 1, v.videoHeight || 1));
       const c = document.createElement("canvas");
       c.width = Math.round((v.videoWidth || 480) * sc); c.height = Math.round((v.videoHeight || 360) * sc);
       c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
-      return await new Promise(res => c.toBlob(b => res(b), "image/jpeg", QF.qa));
+      return await new Promise(res => c.toBlob(b => res(b), "image/jpeg", 0.55));
     } catch (e) {
       if (!fotoAutoAvisoRef.current || forzar) { fotoAutoAvisoRef.current = true; alert("⚠️ No se pudo tomar la foto automática (" + (errPuente ? "cámara de seguridad: " + errPuente + "; webcam: " : "") + (e.name === "NotAllowedError" ? "falta dar permiso a la cámara en el navegador" : e.message) + "). La orden se guardó normal."); }
       return null;
     } finally { if (stream) stream.getTracks().forEach(t => t.stop()); }
   };
   const subirUnaFotoAuto = async (path, blob, orderNumber) => {
+    if (RUNS_IN_TAURI) {
+      // Versión de escritorio: no hay Supabase Storage; la foto se guarda como texto (base64) en el registro
+      const dataUrl = await blobToDataUrl(blob);
+      if (!dataUrl) throw new Error("no se pudo leer la foto");
+      const rowL = await db.post("order_media", { order_number: orderNumber, type: "photo", url: dataUrl, employee: user?.name || "", date: today, evento: /\/ingreso_/.test(path) ? "ingreso" : "entrega" });
+      if (!(Array.isArray(rowL) && rowL[0])) throw new Error("no se guardó el registro");
+      return;
+    }
     const r = await fetch(`${SUPABASE_URL}/storage/v1/object/evidencias/${path}`, { method: "POST", headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "image/jpeg" }, body: blob });
     if (!r.ok) throw new Error("subida " + r.status);
     const url = `${SUPABASE_URL}/storage/v1/object/public/evidencias/${path}`;
@@ -2128,15 +2099,28 @@ export default function LavanderiaApp() {
     let avisoLocal = "";
     if (copiaLocalFotos) { const er = await guardarCopiaLocal(item); if (er) avisoLocal = er; }
     try {
-      const ext = item.type === "photo" ? "jpg" : "webm";
-      const path = `${today}/${item.type}-${item.id}.${ext}`;
-      const uploadRes = await fetch(`${SUPABASE_URL}/storage/v1/object/evidencias/${path}`, {
-        method: "POST",
-        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": item.type === "photo" ? "image/jpeg" : "video/webm" },
-        body: item.blob
-      });
-      if (!uploadRes.ok) throw new Error("No se pudo subir el archivo (revisa que el bucket 'evidencias' exista y sea público)");
-      const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/evidencias/${path}`;
+      let publicUrl;
+      if (RUNS_IN_TAURI) {
+        // En la versión local no hay Supabase Storage — la foto/video se
+        // guarda directo como texto (base64) dentro del mismo registro,
+        // así queda incluida automáticamente en los respaldos.
+        publicUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reject;
+          reader.readAsDataURL(item.blob);
+        });
+      } else {
+        const ext = item.type === "photo" ? "jpg" : "webm";
+        const path = `${today}/${item.type}-${item.id}.${ext}`;
+        const uploadRes = await fetch(`${SUPABASE_URL}/storage/v1/object/evidencias/${path}`, {
+          method: "POST",
+          headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": item.type === "photo" ? "image/jpeg" : "video/webm" },
+          body: item.blob
+        });
+        if (!uploadRes.ok) throw new Error("No se pudo subir el archivo (revisa que el bucket 'evidencias' exista y sea público)");
+        publicUrl = `${SUPABASE_URL}/storage/v1/object/public/evidencias/${path}`;
+      }
       await db.post("order_media", { order_number: item.orderNumber || null, type: item.type, url: publicUrl, employee: user?.name || "", date: today });
       setCapturedMedia(prev => prev.map(m => m.id === id ? { ...m, uploading: false, uploaded: true } : m));
       if (avisoLocal) alert("⚠️ Se subió a la nube, pero NO se pudo guardar la copia en el computador: " + avisoLocal);
@@ -2162,7 +2146,7 @@ export default function LavanderiaApp() {
     if (!window.confirm("¿Eliminar esta foto/video? No se puede deshacer.")) return;
     try {
       const marker = "/evidencias/";
-      const idx = item.url.indexOf(marker);
+      const idx = RUNS_IN_TAURI ? -1 : item.url.indexOf(marker);
       if (idx !== -1) {
         const path = item.url.slice(idx + marker.length);
         await fetch(`${SUPABASE_URL}/storage/v1/object/evidencias/${path}`, {
@@ -2256,11 +2240,7 @@ export default function LavanderiaApp() {
     const strValue = typeof value === "string" ? value : JSON.stringify(value);
     try { localStorage.setItem(key, strValue); } catch {}
     try {
-      await fetch(`${SUPABASE_URL}/rest/v1/config?on_conflict=key`, {
-        method: "POST",
-        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json", Prefer: "resolution=merge-duplicates" },
-        body: JSON.stringify({ key, value: strValue })
-      });
+      await db.setConfig(key, strValue);
       return true;
     } catch (e) { console.error("No se pudo guardar en config:", key, e); return false; }
   };
@@ -2432,34 +2412,13 @@ export default function LavanderiaApp() {
     data += BOLD_ON;
     data += rpad("Total a Pagar:", "$" + Math.round(Number(order.price)).toLocaleString('es-CO')) + LF;
     data += BOLD_OFF;
-    if (piezasTamano > 0) {
-      const sz = sizeCmdOf(piezasTamano);
-      const cols = Math.max(8, Math.floor(anchoRecibo / piezasTamano));
-      const izq = "Piezas:", der = String(order.garments);
-      data += BOLD_ON + GS + "!" + sz + izq + " ".repeat(Math.max(1, cols - izq.length - der.length)) + der + LF + GS + "!\x00" + BOLD_OFF;
-    } else {
-      data += rpad("No. Piezas:", String(order.garments)) + LF;
-    }
+    data += rpad("No. Piezas:", String(order.garments)) + LF;
     data += LINE + LF;
     if (order.notes) {
-      if (obsTamano > 0) {
-        const cols = Math.max(8, Math.floor(anchoRecibo / obsTamano));
-        const palabras = ("Obs: " + normalize(order.notes)).split(" ");
-        const lineas = []; let act = "";
-        palabras.forEach(w => {
-          while (w.length > cols) { if (act) { lineas.push(act); act = ""; } lineas.push(w.slice(0, cols)); w = w.slice(cols); }
-          if (!act) act = w; else if ((act + " " + w).length <= cols) act += " " + w; else { lineas.push(act); act = w; }
-        });
-        if (act) lineas.push(act);
-        data += NORMAL_FONT + BOLD_ON + GS + "!" + sizeCmdOf(obsTamano);
-        lineas.forEach(l => { data += l + LF; });
-        data += GS + "!\x00" + BOLD_OFF + NORMAL_FONT;
-      } else {
-        data += NORMAL_FONT;
-        data += SMALL;
-        data += "Obs: " + normalize(order.notes) + LF;
-        data += NORMAL_FONT;
-      }
+      data += NORMAL_FONT;
+      data += SMALL;
+      data += "Obs: " + normalize(order.notes) + LF;
+      data += NORMAL_FONT;
       data += LINE + LF;
     }
     if (mostrarMensajeTemporada && mensajeTemporada) {
@@ -2546,6 +2505,7 @@ export default function LavanderiaApp() {
     const fechaHoy = new Date().toLocaleDateString('es-CO', { day: 'numeric', month: 'long', year: 'numeric' });
     const horaImpresion = new Date().toLocaleString('es-CO');
     const w = window.open("", "_blank", "width=400,height=800");
+    if (!w) { alert("No se pudo abrir la ventana de impresión."); return; }
     w.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title></title>
     <style>
       * { margin:0; padding:0; box-sizing:border-box; }
@@ -2720,7 +2680,7 @@ export default function LavanderiaApp() {
       const orderId = res[0].id;
       await db.post("order_items", { order_id: orderId, garment_type: newManualOrder.garment_desc || "Prenda manual", quantity: 1, price, color: "", service: "lavado_normal", delivered_qty: newManualOrder.already_delivered ? 1 : 0 });
       setOrders(prev => [...prev, res[0]]);
-      await loadDataLigero();
+      await loadData();
       alert(`✅ Orden ${num} creada correctamente.`);
       setNewManualOrder({ order_number: "", client_name: "", phone: "", garment_desc: "", price: "", date: today, already_delivered: false, delivered_at: today, payment_method: "efectivo" });
       setShowManualOrder(false);
@@ -2728,6 +2688,253 @@ export default function LavanderiaApp() {
       alert("❌ Hubo un error creando la orden. Revisa que el número de recibo no esté repetido.");
     }
     setSavingManualOrder(false);
+  };
+
+
+  // ─── IMPORTAR ÓRDENES DESDE CSV ─────────────────────────────────────────────
+  // Lee un CSV (como el que exporta el Inventario) y crea clientes + órdenes
+  // conservando el número de recibo. Un renglón = una orden con una sola línea
+  // de prendas "N prenda(s) (importado)".
+  const parseCSVText = (text) => {
+    text = text.replace(/^\uFEFF/, "");
+    const firstLine = text.split(/\r?\n/)[0] || "";
+    const delim = (firstLine.match(/;/g) || []).length > (firstLine.match(/,/g) || []).length ? ";" : ",";
+    const rows = []; let row = [], cell = "", q = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (q) {
+        if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+        else cell += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === delim) { row.push(cell); cell = ""; }
+      else if (ch === "\n") { row.push(cell); rows.push(row); row = []; cell = ""; }
+      else if (ch !== "\r") cell += ch;
+    }
+    if (cell !== "" || row.length) { row.push(cell); rows.push(row); }
+    return rows.filter(r => r.some(c => String(c).trim() !== ""));
+  };
+
+  const normHeader = (h) => String(h || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+
+  const readImportFile = async (file) => {
+    if (!file) return;
+    if (/\.xlsx?$/i.test(file.name)) { alert("Por ahora solo se aceptan archivos CSV o el archivo .json de migración. En Excel usa: Archivo → Guardar como → CSV (delimitado por comas)."); return; }
+    const text = await file.text();
+    if (/\.json$/i.test(file.name)) {
+      // Archivo de migración completo (con el detalle de prendas, abonos, etc.)
+      let pack;
+      try { pack = JSON.parse(text); } catch { alert("El archivo .json está dañado o incompleto."); return; }
+      if (pack?.format !== "lavagest-migracion" || !Array.isArray(pack.orders)) { alert("Este .json no es un archivo de migración de LavaGest. Genéralo con el botón 'Exportar inventario completo' en Configuración."); return; }
+      const existingJ = new Set(orders.map(o => String(o.order_number || "").toUpperCase()));
+      const seenJ = new Set();
+      const rowsJ = pack.orders.map((o, idx) => {
+        const num = String(o.order_number || "").toUpperCase();
+        let state = "ok";
+        if (!num || !o.client_name) state = "error";
+        else if (existingJ.has(num) || seenJ.has(num)) state = "duplicada";
+        seenJ.add(num);
+        const warnings = [];
+        if (!(o.items || []).length) warnings.push("sin detalle de prendas");
+        const phone = String(o.phone || "").replace(/\D/g, "");
+        if (phone && phone.length !== 10) warnings.push("teléfono raro");
+        return { line: idx + 1, num, client: o.client_name || "", phone, price: Math.round(Number(o.price) || 0), garments: Number(o.garments) || 0, date: o.date || "", delivery_date: o.delivery_date || "", status: o.status, service: o.service, warnings, state, full: o };
+      });
+      const validJ = rowsJ.filter(r => r.state === "ok");
+      const knownJ = new Set(clients.map(c => String(c.phone || "").replace(/\D/g, "")).filter(Boolean));
+      const statsJ = {
+        total: rowsJ.length, ok: validJ.length,
+        dup: rowsJ.filter(r => r.state === "duplicada").length,
+        err: rowsJ.filter(r => r.state === "error").length,
+        warn: validJ.filter(r => r.warnings.length).length,
+        newClients: new Set((pack.clients || []).map(c => String(c.phone || "").replace(/\D/g, "")).filter(ph => ph && !knownJ.has(ph))).size,
+        value: validJ.reduce((a, r) => a + r.price, 0),
+        garments: validJ.reduce((a, r) => a + r.garments, 0),
+        items: validJ.reduce((a, r) => a + (r.full.items || []).length, 0),
+      };
+      setImportData({ fileName: file.name, rows: rowsJ, stats: statsJ, meta: { clients: pack.clients || [], agencies: pack.agencies || [], domiciliarios: pack.domiciliarios || [] } });
+      return;
+    }
+    const table = parseCSVText(text);
+    if (table.length < 2) { alert("El archivo está vacío o no tiene datos."); return; }
+    const headers = table[0].map(normHeader);
+    const find = (...names) => headers.findIndex(h => names.some(n => h === n || h.startsWith(n)));
+    const col = {
+      num: find("orden", "numero", "n orden", "recibo", "factura"),
+      client: find("cliente", "nombre"),
+      phone: find("telefono", "celular", "tel", "movil"),
+      service: find("servicio"),
+      garments: find("prendas", "cantidad"),
+      price: find("valor", "total", "precio"),
+      status: find("estado"),
+      date: find("f ingreso", "fecha ingreso", "ingreso", "fecha"),
+      delivery: find("f entrega", "fecha entrega", "entrega"),
+    };
+    if (col.num < 0 || col.client < 0) { alert("No encuentro las columnas '# Orden' y 'Cliente' en el archivo. Revisa los encabezados de la primera fila."); return; }
+    const validDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(new Date(d + "T12:00:00"));
+    const existing = new Set(orders.map(o => String(o.order_number || "").toUpperCase()));
+    const seen = new Set();
+    const rows = table.slice(1).map((r, idx) => {
+      const get = (c) => (c >= 0 ? String(r[c] ?? "").trim() : "");
+      const num = get(col.num).toUpperCase();
+      const warnings = [];
+      let state = "ok";
+      if (!num) state = "error";
+      else if (existing.has(num)) state = "duplicada";
+      else if (seen.has(num)) state = "duplicada";
+      seen.add(num);
+      const client = get(col.client).replace(/\s+/g, " ");
+      if (!client) state = "error";
+      const phone = get(col.phone).replace(/\D/g, "");
+      if (!phone) warnings.push("sin teléfono"); else if (phone.length !== 10) warnings.push("teléfono raro");
+      const price = Math.round(Number(get(col.price).replace(/[^\d.-]/g, "")) || 0);
+      if (!price) warnings.push("sin valor");
+      const garments = Math.max(1, parseInt(get(col.garments), 10) || 1);
+      const dIn = get(col.date), dOut = get(col.delivery);
+      const date = validDate(dIn) ? dIn : today;
+      const delivery_date = validDate(dOut) ? dOut : date;
+      const st = normHeader(get(col.status));
+      const status = st.startsWith("entreg") ? "entregado" : "listo";
+      // servicio: quitar emojis y buscar por nombre en los servicios configurados
+      const svcText = normHeader(get(col.service));
+      const svcIds = (services || DEFAULT_SERVICES).filter(sv => svcText.includes(normHeader(sv.label))).map(sv => sv.id);
+      const service = svcIds.length ? svcIds.join(",") : "lavado_normal";
+      return { line: idx + 2, num, client, phone, price, garments, date, delivery_date, status, service, warnings, state };
+    });
+    const valid = rows.filter(r => r.state === "ok");
+    const phonesNew = new Set(), namesNew = new Set();
+    const knownPhones = new Set(clients.map(c => String(c.phone || "").replace(/\D/g, "")).filter(Boolean));
+    valid.forEach(r => { if (r.phone ? !knownPhones.has(r.phone) : false) phonesNew.add(r.phone); });
+    const stats = {
+      total: rows.length, ok: valid.length,
+      dup: rows.filter(r => r.state === "duplicada").length,
+      err: rows.filter(r => r.state === "error").length,
+      warn: valid.filter(r => r.warnings.length).length,
+      newClients: phonesNew.size,
+      value: valid.reduce((a, r) => a + r.price, 0),
+      garments: valid.reduce((a, r) => a + r.garments, 0),
+    };
+    setImportData({ fileName: file.name, rows, stats });
+  };
+
+  const runImport = async () => {
+    if (!importData || importing) return;
+    const valid = importData.rows.filter(r => r.state === "ok");
+    if (!valid.length) { alert("No hay órdenes nuevas para importar."); return; }
+    const clave = await getClave();
+    const pwd = await askClave("Clave de administrador para importar:");
+    if (pwd !== clave) { if (pwd !== null) alert("❌ Clave incorrecta"); return; }
+    if (!window.confirm(`¿Importar ${valid.length} órdenes? Se recomienda hacer un respaldo antes.`)) return;
+    setImporting(true);
+    let created = 0, failed = 0, newClients = 0;
+    try {
+      // 1) Clientes nuevos (por teléfono; sin teléfono, por nombre)
+      const keyOf = (name, phone) => phone ? "p:" + phone : "n:" + String(name || "").toLowerCase();
+      const known = new Set(clients.map(c => keyOf(c.name, String(c.phone || "").replace(/\D/g, ""))));
+      const toCreate = new Map();
+      if (importData.meta) {
+        // Archivo de migración: se conservan todos los clientes tal cual estaban
+        (importData.meta.clients || []).forEach(c => {
+          const ph = String(c.phone || "").replace(/\D/g, "");
+          const k = keyOf(c.name, ph);
+          if (known.has(k) || toCreate.has(k)) return;
+          toCreate.set(k, { name: c.name || "", phone: ph, email: c.email || "", total_orders: Number(c.total_orders) || 0 });
+        });
+      }
+      valid.forEach(r => {
+        const k = keyOf(r.client, r.phone);
+        if (known.has(k)) return;
+        if (!toCreate.has(k)) toCreate.set(k, { name: r.client, phone: r.phone, email: "", total_orders: 0 });
+        if (!importData.meta) toCreate.get(k).total_orders += 1;
+      });
+      let n = 0;
+      for (const c of toCreate.values()) {
+        setImportProgress(`Creando clientes… ${++n}/${toCreate.size}`);
+        try { await db.post("clients", c); newClients++; } catch {}
+      }
+      // 2) Órdenes (en la nube se mandan de a 8 en paralelo; en escritorio una a una)
+      const size = RUNS_IN_TAURI ? 1 : 8;
+      // Agencias y domiciliarios del archivo de migración: se reusan por nombre o se crean
+      const agMap = {}, domMap = {};
+      if (importData.meta) {
+        const strip = (x) => { const { id, created_at, ...rest } = x; return rest; };
+        for (const a of importData.meta.agencies || []) {
+          const ex = agencies.find(z => String(z.name || "").toLowerCase() === String(a.name || "").toLowerCase());
+          if (ex) { agMap[a.id] = ex.id; continue; }
+          try { const res = await db.post("agencies", strip(a)); if (Array.isArray(res) && res[0]) agMap[a.id] = res[0].id; } catch {}
+        }
+        for (const d of importData.meta.domiciliarios || []) {
+          const ex = domiciliarios.find(z => String(z.name || "").toLowerCase() === String(d.name || "").toLowerCase());
+          if (ex) { domMap[d.id] = ex.id; continue; }
+          try { const res = await db.post("domiciliarios", strip(d)); if (Array.isArray(res) && res[0]) domMap[d.id] = res[0].id; } catch {}
+        }
+      }
+      const saveFull = async (r) => {
+        const { id: _i, created_at: _c, items = [], abonos: ab = [], partials = [], ...base } = r.full;
+        const body = { ...base, agencia_id: base.agencia_id ? (agMap[base.agencia_id] || null) : null, domiciliario_id: base.domiciliario_id ? (domMap[base.domiciliario_id] || null) : null };
+        const res = await db.post("orders", body);
+        if (!(Array.isArray(res) && res[0])) throw new Error("orden no creada");
+        const oid = res[0].id;
+        const clean = (x) => { const { id, created_at, order_id, ...rest } = x; return { order_id: oid, ...rest }; };
+        for (const it of items) await db.post("order_items", clean(it));
+        for (const a of ab) await db.post("abonos", clean(a));
+        for (const pd of partials) await db.post("partial_deliveries", clean(pd));
+      };
+      const saveOne = async (r) => {
+        if (r.full) return saveFull(r);
+        const o = {
+          order_number: r.num, client_name: r.client, phone: r.phone, status: r.status,
+          notes: "Importada desde archivo.", delivery_date: r.delivery_date, service: r.service,
+          employee: user.name, date: r.date, garments: r.garments, price: r.price, a_domicilio: false,
+          ...(r.status === "entregado" ? { delivered_at: r.delivery_date, delivered_by: user.name, payment_method: "efectivo" } : {}),
+        };
+        const res = await db.post("orders", o);
+        if (!(Array.isArray(res) && res[0])) throw new Error("orden no creada");
+        await db.post("order_items", { order_id: res[0].id, garment_type: `${r.garments} prenda${r.garments > 1 ? "s" : ""} (importado)`, quantity: 1, price: r.price, color: "", service: r.service.split(",")[0], delivered_qty: r.status === "entregado" ? 1 : 0 });
+      };
+      for (let i = 0; i < valid.length; i += size) {
+        setImportProgress(`Importando órdenes… ${Math.min(i + size, valid.length)}/${valid.length}`);
+        const results = await Promise.allSettled(valid.slice(i, i + size).map(saveOne));
+        results.forEach(x => x.status === "fulfilled" ? created++ : failed++);
+      }
+      // 3) Que el próximo recibo continúe después del mayor número "S" importado
+      const sNums = (arr) => arr.map(x => /^S(\d+)$/i.exec(String(x || ""))).filter(Boolean).map(m => Number(m[1]));
+      const maxOld = Math.max(0, ...sNums(orders.map(o => o.order_number)));
+      const maxNew = Math.max(0, ...sNums(valid.map(r => r.num)));
+      if (maxNew > maxOld) { try { await db.rpc("set_order_seq", { val: maxNew }); } catch {} }
+      await loadData();
+      alert(`✅ Importación terminada.\n\nÓrdenes creadas: ${created}${failed ? `\nFallaron: ${failed}` : ""}\nClientes nuevos: ${newClients}${maxNew > maxOld ? `\n\nEl próximo recibo será S${String(maxNew + 1).padStart(6, "0")}.` : ""}`);
+      setImportData(null);
+    } catch (e) {
+      alert("❌ La importación se detuvo: " + (e?.message || e) + "\n\nLo ya importado quedó guardado; puedes volver a cargar el archivo (las órdenes repetidas se omiten).");
+    }
+    setImporting(false);
+    setImportProgress("");
+  };
+
+
+  // Exporta TODO lo que está pendiente (con detalle de prendas, abonos y entregas parciales)
+  // en un archivo .json para cargarlo en otra instalación. Usa los datos que la app ya
+  // tiene en memoria: no hace ninguna consulta extra al servidor.
+  const exportMigracion = () => {
+    const pend = orders.filter(o => o.status !== "entregado");
+    if (!pend.length) { alert("No hay órdenes pendientes para exportar."); return; }
+    const ids = new Set(pend.map(o => o.id));
+    const pack = {
+      format: "lavagest-migracion", version: 1, exported_at: new Date().toISOString(),
+      orders: pend.map(o => ({
+        ...o,
+        items: orderItems[o.id] || [],
+        abonos: abonos.filter(a => a.order_id === o.id),
+        partials: partialDeliveries.filter(p => p.order_id === o.id),
+      })),
+      clients, agencies, domiciliarios,
+    };
+    const blob = new Blob([JSON.stringify(pack)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `migracion_lavagest_${today}.json`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    alert(`✅ Exportadas ${pend.length} órdenes pendientes con ${pend.reduce((n, o) => n + (orderItems[o.id] || []).length, 0)} líneas de detalle.`);
   };
 
   const exportClients = () => {
@@ -2799,13 +3006,35 @@ export default function LavanderiaApp() {
     </div>
   );
 
-  if (trialExpiresAt && today > trialExpiresAt) return (
+  if (RUNS_IN_TAURI && licenseInfo?.clock_tampered) return (
+    <div style={{ minHeight: "100vh", background: "var(--bg-app)", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Segoe UI', sans-serif" }}>
+      <div style={{ background: "var(--bg-card)", borderRadius: 20, padding: "48px 40px", width: 400, maxWidth: "90vw", border: "1px solid rgba(255,213,79,0.4)", textAlign: "center" }}>
+        <div style={{ fontSize: 64, marginBottom: 16 }}>🕒</div>
+        <h2 style={{ color: "var(--warning-text)", fontSize: 25, fontWeight: 800, margin: "0 0 12px" }}>Revisa la fecha y hora del equipo</h2>
+        <p style={{ color: "var(--text-muted)", fontSize: 16, lineHeight: 1.6, margin: "0 0 20px" }}>Se detectó que la fecha de Windows está atrasada respecto a la última vez que se usó el sistema. Corrige la fecha y hora del computador y vuelve a abrir LavaGest.</p>
+        <button onClick={refreshLicense} style={{ ...btn, background: "linear-gradient(135deg,#FFD54F,#FFA000)", color: "#1a1a1a", fontWeight: 700 }}>🔄 Ya la corregí, reintentar</button>
+      </div>
+    </div>
+  );
+
+  if (RUNS_IN_TAURI ? !!licenseInfo?.expired : (trialExpiresAt && today > trialExpiresAt)) return (
     <div style={{ minHeight: "100vh", background: "var(--bg-app)", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Segoe UI', sans-serif" }}>
       <div style={{ background: "var(--bg-card)", borderRadius: 20, padding: "48px 40px", width: 380, maxWidth: "90vw", border: "1px solid rgba(255,213,79,0.4)", textAlign: "center" }}>
         <div style={{ fontSize: 64, marginBottom: 16 }}>⏰</div>
         <h2 style={{ color: "var(--warning-text)", fontSize: 25, fontWeight: 800, margin: "0 0 12px" }}>Período de Prueba Finalizado</h2>
         <p style={{ color: "var(--text-muted)", fontSize: 16, lineHeight: 1.6, margin: "0 0 20px" }}>El período de prueba de LavaGest para este negocio ya terminó.</p>
         <p style={{ color: "var(--text-dim)", fontSize: 14 }}>Contacta a tu proveedor para continuar usando el sistema.</p>
+        {RUNS_IN_TAURI && (
+          <div style={{ marginTop: 24, paddingTop: 20, borderTop: "1px solid var(--border)", textAlign: "left" }}>
+            <label style={{ fontSize: 13, color: "var(--text-muted)", display: "block", marginBottom: 6, fontWeight: 600 }}>CÓDIGO DEL PROVEEDOR</label>
+            <input type="password" value={licCode} onChange={e => setLicCode(e.target.value)} onKeyDown={e => e.key === "Enter" && licenseAction("activate")} placeholder="••••••" style={{ ...inp, marginBottom: 10 }} />
+            <button onClick={() => licenseAction("activate")} disabled={licBusy} style={{ ...btn, width: "100%", background: "linear-gradient(135deg,#66BB6A,#2E7D32)", color: "#fff", fontWeight: 700, marginBottom: 10 }}>{licBusy ? "Verificando..." : "🔑 Activar licencia"}</button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <input type="number" value={licDays} onChange={e => setLicDays(e.target.value)} style={{ ...inp, width: 80 }} />
+              <button onClick={() => licenseAction("trial")} disabled={licBusy} style={{ ...btn, flex: 1, background: "rgba(255,213,79,0.15)", color: "#FFD54F", border: "1px solid rgba(255,213,79,0.4)", fontWeight: 700 }}>Extender prueba (días)</button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -2821,22 +3050,40 @@ export default function LavanderiaApp() {
           <p style={{ color: "rgba(255,255,255,0.5)", fontSize: 15, marginTop: 4 }}>Sistema de Gestión Lavanderías by LavaGest</p>
           {trialExpiresAt && today <= trialExpiresAt && (() => {
             const dias = Math.max(0, Math.round((new Date(trialExpiresAt+"T00:00:00") - new Date(today+"T00:00:00")) / 86400000));
-            return <div style={{ marginTop: 10, display: "inline-block", background: "rgba(255,213,79,0.15)", border: "1px solid rgba(255,213,79,0.4)", borderRadius: 20, padding: "4px 12px", fontSize: 13, color: "var(--warning-text)", fontWeight: 700 }}>⏰ Prueba: {dias === 0 ? "vence hoy" : `${dias} día${dias!==1?"s":""} restante${dias!==1?"s":""}`}</div>;
+            return <div style={{ marginTop: 10, display: "inline-block", background: "rgba(255,213,79,0.15)", border: "1px solid rgba(255,213,79,0.4)", borderRadius: 20, padding: "4px 12px", fontSize: 13, color: "#FFD54F", fontWeight: 700 }}>⏰ Prueba: {dias === 0 ? "vence hoy" : `${dias} día${dias!==1?"s":""} restante${dias!==1?"s":""}`}</div>;
           })()}
         </div>
-        <div style={{ marginBottom: 16 }}>
-          <label style={{ color: "rgba(255,255,255,0.6)", fontSize: 14, fontWeight: 600, display: "block", marginBottom: 6 }}>USUARIO</label>
-          <select value={selectedEmp?.id || ""} onChange={e => setSelectedEmp(employees.find(u => u.id === e.target.value))} style={{ width: "100%", padding: "12px 14px", borderRadius: 10, border: "1px solid rgba(255,255,255,0.15)", background: "rgba(255,255,255,0.08)", color: "#fff", fontSize: 16 }}>
-            {employees.map(u => <option key={u.id} value={u.id} style={{ background: "#1a1a2e" }}>{u.name}</option>)}
-          </select>
-        </div>
-        <div style={{ marginBottom: 24 }}>
-          <label style={{ color: "rgba(255,255,255,0.6)", fontSize: 14, fontWeight: 600, display: "block", marginBottom: 6 }}>PIN</label>
-          <input type="password" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && handleLogin()} maxLength={6} placeholder="••••"
-            style={{ width: "100%", padding: "12px 14px", borderRadius: 10, border: `1px solid ${pinError ? "#EF5350" : "rgba(255,255,255,0.15)"}`, background: "rgba(255,255,255,0.08)", color: "#fff", fontSize: 23, letterSpacing: 6, textAlign: "center", boxSizing: "border-box" }} />
-          {pinError && <p style={{ color: "#EF5350", fontSize: 14, marginTop: 4, textAlign: "center" }}>PIN incorrecto</p>}
-        </div>
-        <button onClick={handleLogin} style={{ width: "100%", padding: 14, borderRadius: 10, border: "none", background: "linear-gradient(135deg,#4FC3F7,#0288D1)", color: "#fff", fontWeight: 700, fontSize: 17, cursor: "pointer" }}>Entrar</button>
+        {employees.length === 0 ? (
+          <>
+            <p style={{ color: "rgba(255,255,255,0.6)", fontSize: 14, textAlign: "center", marginBottom: 20 }}>Todavía no hay ningún usuario. Crea el primero (quedará como administrador):</p>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ color: "rgba(255,255,255,0.6)", fontSize: 14, fontWeight: 600, display: "block", marginBottom: 6 }}>NOMBRE</label>
+              <input value={firstEmpName} onChange={e => setFirstEmpName(e.target.value)} placeholder="Ej: Victor" style={{ width: "100%", padding: "12px 14px", borderRadius: 10, border: "1px solid rgba(255,255,255,0.15)", background: "rgba(255,255,255,0.08)", color: "#fff", fontSize: 16, boxSizing: "border-box" }} />
+            </div>
+            <div style={{ marginBottom: 24 }}>
+              <label style={{ color: "rgba(255,255,255,0.6)", fontSize: 14, fontWeight: 600, display: "block", marginBottom: 6 }}>PIN</label>
+              <input type="password" value={firstEmpPin} onChange={e => setFirstEmpPin(e.target.value)} onKeyDown={e => e.key === "Enter" && createFirstEmployee()} maxLength={6} placeholder="••••"
+                style={{ width: "100%", padding: "12px 14px", borderRadius: 10, border: "1px solid rgba(255,255,255,0.15)", background: "rgba(255,255,255,0.08)", color: "#fff", fontSize: 23, letterSpacing: 6, textAlign: "center", boxSizing: "border-box" }} />
+            </div>
+            <button onClick={createFirstEmployee} style={{ width: "100%", padding: 14, borderRadius: 10, border: "none", background: "linear-gradient(135deg,#4FC3F7,#0288D1)", color: "#fff", fontWeight: 700, fontSize: 17, cursor: "pointer" }}>Crear usuario</button>
+          </>
+        ) : (
+          <>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ color: "rgba(255,255,255,0.6)", fontSize: 14, fontWeight: 600, display: "block", marginBottom: 6 }}>USUARIO</label>
+              <select value={selectedEmp?.id || ""} onChange={e => setSelectedEmp(employees.find(u => u.id === e.target.value))} style={{ width: "100%", padding: "12px 14px", borderRadius: 10, border: "1px solid rgba(255,255,255,0.15)", background: "rgba(255,255,255,0.08)", color: "#fff", fontSize: 16 }}>
+                {employees.map(u => <option key={u.id} value={u.id} style={{ background: "#1a1a2e" }}>{u.name}</option>)}
+              </select>
+            </div>
+            <div style={{ marginBottom: 24 }}>
+              <label style={{ color: "rgba(255,255,255,0.6)", fontSize: 14, fontWeight: 600, display: "block", marginBottom: 6 }}>PIN</label>
+              <input type="password" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && handleLogin()} maxLength={6} placeholder="••••"
+                style={{ width: "100%", padding: "12px 14px", borderRadius: 10, border: `1px solid ${pinError ? "#EF5350" : "rgba(255,255,255,0.15)"}`, background: "rgba(255,255,255,0.08)", color: "#fff", fontSize: 23, letterSpacing: 6, textAlign: "center", boxSizing: "border-box" }} />
+              {pinError && <p style={{ color: "#EF5350", fontSize: 14, marginTop: 4, textAlign: "center" }}>PIN incorrecto</p>}
+            </div>
+            <button onClick={handleLogin} style={{ width: "100%", padding: 14, borderRadius: 10, border: "none", background: "linear-gradient(135deg,#4FC3F7,#0288D1)", color: "#fff", fontWeight: 700, fontSize: 17, cursor: "pointer" }}>Entrar</button>
+          </>
+        )}
       </div>
     </div>
   );
@@ -3030,12 +3277,6 @@ export default function LavanderiaApp() {
           {/* ORDERS */}
           {tab === "orders" && (
             <div>
-              {!historialCompleto && mesesCarga > 0 && (
-                <div style={{ display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",background:"rgba(79,195,247,0.08)",border:"1px solid rgba(79,195,247,0.25)",borderRadius:10,padding:"8px 14px",marginBottom:12,fontSize:14,color:"var(--text-muted)" }}>
-                  <span>📚 Se muestran los últimos {mesesCarga} meses (y las órdenes viejas sin entregar). Para ver datos más antiguos:</span>
-                  <button onClick={cargarHistorialCompleto} disabled={cargandoHistorial} style={{ ...btn, background:"rgba(79,195,247,0.15)",color:"#4FC3F7",padding:"5px 12px",fontSize:14,opacity:cargandoHistorial?0.6:1 }}>{cargandoHistorial ? "Cargando..." : "Cargar historial completo"}</button>
-                </div>
-              )}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, flexWrap: "wrap", gap: 10 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
                   <h2 style={{ margin: 0, fontSize: 25, fontWeight: 800 }}>Órdenes</h2>
@@ -3085,7 +3326,6 @@ export default function LavanderiaApp() {
                             : o.recibo_enviado === "impreso"
                             ? <span style={{ background:"rgba(79,195,247,0.15)",color:"#4FC3F7",padding:"3px 8px",borderRadius:20,fontSize:13,fontWeight:600 }}>🖨️ Impreso</span>
                             : <span style={{ color:"var(--text-dim)",fontSize:13 }}>—</span>}
-                          {o.recordatorio_wa_at && <div title={textoRecordatorio(o)} style={{ fontSize:12,color:"var(--warning-text)",marginTop:3,fontWeight:700,whiteSpace:"nowrap" }}>🔔 {new Date(o.recordatorio_wa_at).toLocaleDateString("es-CO",{day:"2-digit",month:"short"})}{(Number(o.recordatorio_wa_count)||1)>1?` ×${o.recordatorio_wa_count}`:""}</div>}
                         </td>
                         <td style={{ padding: "12px 14px" }}>
                           {(() => { const abonado=getAbonado(o.id); const saldo=getSaldo(o); return abonado>0?<div style={{ fontSize:13 }}><div style={{ color:"#66BB6A" }}>Abonado: ${Math.round(abonado).toLocaleString()}</div><div style={{ color:saldo>0?"var(--warning-text)":"#66BB6A",fontWeight:700 }}>Saldo: ${Math.round(saldo).toLocaleString()}</div></div>:null; })()}
@@ -3098,7 +3338,7 @@ export default function LavanderiaApp() {
                             ) : (
                               <button title="Corregir método de pago" onClick={() => { setMarkPaidModal(o); setMarkPaidMethod(o.payment_method || "efectivo"); }} style={{ ...btn, background: "rgba(255,138,101,0.15)", color: "#FF8A65", padding: "5px 10px", fontSize: 14 }}>✏️💰</button>
                             )}
-                            <button onClick={() => printOrderQZ(o, null, 1)} title="Imprimir" style={{ ...btn, background: "rgba(79,195,247,0.15)", color: "#4FC3F7", padding: "5px 10px", fontSize: 14 }}>🖨️</button>{o.phone && <button onClick={() => enviarReciboWA(o)} title="Enviar recibo por WhatsApp" style={{ ...btn, background: "rgba(37,211,102,0.15)", color: "#25D366", padding: "5px 10px", fontSize: 14 }}>📱</button>}{o.phone && o.status === "listo" && <button onClick={() => { if (yaRecordadoHoy(o) && !window.confirm("Ya se le envió un recordatorio hoy a este cliente. ¿Enviar otro de todas formas?")) return; marcarRecordatorio(o); window.open(getWhatsAppUrl(negocioPais + o.phone.replace(/[^0-9]/g, ""), getRandomWaMensaje(o.client_name, shownOrderNum(o.order_number))), "lavagest_whatsapp"); }} title={o.recordatorio_wa_at ? textoRecordatorio(o) + " — enviar otro" : "Enviar recordatorio por WhatsApp"} style={{ ...btn, background: "rgba(255,213,79,0.15)", color: "var(--warning-text)", padding: "5px 10px", fontSize: 14 }}>🔔</button>}
+                            <button onClick={() => printOrderQZ(o, null, 1)} title="Imprimir" style={{ ...btn, background: "rgba(79,195,247,0.15)", color: "#4FC3F7", padding: "5px 10px", fontSize: 14 }}>🖨️</button>{o.phone && <button onClick={() => enviarReciboWA(o)} title="Enviar recibo por WhatsApp" style={{ ...btn, background: "rgba(37,211,102,0.15)", color: "#25D366", padding: "5px 10px", fontSize: 14 }}>📱</button>}
                             <button onClick={async () => { const ok=await checkClave("eliminar"); if(!ok)return; if(window.confirm("¿Eliminar esta orden?"))deleteOrder(o.id); }} title="Eliminar" style={{ ...btn, background: "rgba(239,83,80,0.15)", color: "#EF5350", padding: "5px 10px", fontSize: 14 }}>🗑</button>
                           </div>
                         </td>
@@ -3210,7 +3450,7 @@ export default function LavanderiaApp() {
                         </div>
                         <div style={{ textAlign: "right", marginLeft: 12 }}>
                           <div style={{ fontWeight: 800, fontSize: 21, color: "#66BB6A", marginBottom: 4 }}>${Math.round(Number(o.price))}</div>
-                          <button onClick={() => { setEntregaResult(o); setEntregaConfirmed(false); setEntregaPayment(""); setEntregaSinRecibo(false); setShowParcialForm(false); setParcialQtys({}); setParcialConfirmedInfo(null); setParcialPayment(""); setParcialPago(""); }} style={{ ...btn, background: yaSinRecibo?"rgba(239,83,80,0.15)":"rgba(79,195,247,0.1)", color: yaSinRecibo?"#EF5350":"#4FC3F7", padding: "4px 10px", fontSize: 13 }}>Ver detalle →</button>
+                          <button onClick={() => { setEntregaResult(o); setEntregaConfirmed(false); setEntregaPayment(""); setEntregaSinRecibo(false); setShowParcialForm(false); setParcialQtys({}); setParcialConfirmedInfo(null); setParcialPayment(""); }} style={{ ...btn, background: yaSinRecibo?"rgba(239,83,80,0.15)":"rgba(79,195,247,0.1)", color: yaSinRecibo?"#EF5350":"#4FC3F7", padding: "4px 10px", fontSize: 13 }}>Ver detalle →</button>
                         </div>
                       </div>
                     </div>;
@@ -3238,7 +3478,6 @@ export default function LavanderiaApp() {
                               : env === "impreso"
                               ? <span style={{ background:"rgba(79,195,247,0.15)",color:"#4FC3F7",padding:"4px 12px",borderRadius:20,fontSize:14,fontWeight:700 }}>🖨️ Recibo impreso (no enviado por WhatsApp)</span>
                               : <span style={{ background:"rgba(255,255,255,0.06)",color:"var(--text-dim)",padding:"4px 12px",borderRadius:20,fontSize:14,fontWeight:600 }}>Recibo sin enviar por WhatsApp</span>}
-                            {(() => { const rr = orders.find(x => x.id === entregaResult.id) || entregaResult; return rr.recordatorio_wa_at ? <span style={{ marginLeft:8,background:"rgba(255,213,79,0.15)",color:"var(--warning-text)",padding:"4px 12px",borderRadius:20,fontSize:14,fontWeight:700,display:"inline-block" }}>{textoRecordatorio(rr)}</span> : null; })()}
                           </div>;
                         })()}
                       </div>
@@ -3266,11 +3505,11 @@ export default function LavanderiaApp() {
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                           {entregaResultMedia.map(m => (
                             <div key={m.id} style={{ position:"relative" }}>
-                              <a href={m.url} target="_blank" rel="noreferrer" style={{ display:"block" }}>
+                              <a href={RUNS_IN_TAURI ? undefined : m.url} target="_blank" rel="noreferrer" style={{ display:"block" }}>
                                 {m.type === "photo" ? (
                                   <img src={m.url} alt="" style={{ width:70,height:70,objectFit:"cover",borderRadius:8,border:"1px solid var(--border)" }} />
                                 ) : (
-                                  <div style={{ width:70,height:70,borderRadius:8,border:"1px solid var(--border)",background:"var(--bg-surface)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:24 }}>🎬</div>
+                                  RUNS_IN_TAURI ? <video src={m.url} controls style={{ width:70,height:70,objectFit:"cover",borderRadius:8,border:"1px solid var(--border)" }} /> : <div style={{ width:70,height:70,borderRadius:8,border:"1px solid var(--border)",background:"var(--bg-surface)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:24 }}>🎬</div>
                                 )}
                                 {etiquetaFotoAuto(m) && <div style={{ position:"absolute",bottom:2,left:2,right:2,background:"rgba(0,0,0,0.7)",borderRadius:5,padding:"1px 3px",fontSize:10,color:"#fff",textAlign:"center" }}>{etiquetaFotoAuto(m)}</div>}
                               </a>
@@ -3304,14 +3543,9 @@ export default function LavanderiaApp() {
                         </div>
                         <button onClick={confirmarEntrega} disabled={!entregaPayment} style={{ ...btn, width:"100%",background:"linear-gradient(135deg,#66BB6A,#388E3C)",color:"#fff",padding:16,fontSize:18,fontWeight:800,borderRadius:10,marginBottom:10,opacity:!entregaPayment?0.5:1,cursor:!entregaPayment?"not-allowed":"pointer" }}>{!entregaPayment?"⚠️ Selecciona un método de pago":`✅ Confirmar Entrega Completa · $${Math.round(getSaldo(entregaResult))}`}</button>
                         {getItemsPendientes(entregaResult.id).length > 1 && (
-                          <button onClick={() => { setShowParcialForm(true); setParcialQtys({}); setParcialPayment(""); setParcialPago(""); }} style={{ ...btn, width:"100%",background:"rgba(255,138,101,0.15)",color:"#FF8A65",border:"1px solid rgba(255,138,101,0.4)",padding:14,fontSize:16,fontWeight:700,borderRadius:10,marginTop:10 }}>📦 Entrega Parcial (solo algunas prendas)</button>
+                          <button onClick={() => { setShowParcialForm(true); setParcialQtys({}); setParcialPayment(""); }} style={{ ...btn, width:"100%",background:"rgba(255,138,101,0.15)",color:"#FF8A65",border:"1px solid rgba(255,138,101,0.4)",padding:14,fontSize:16,fontWeight:700,borderRadius:10,marginTop:10 }}>📦 Entrega Parcial (solo algunas prendas)</button>
                         )}
                         <button onClick={() => { setAbonoModal(entregaResult); setNewAbono({ amount:"", payment_method:"efectivo", date: today }); }} style={{ ...btn, width:"100%",background:"rgba(255,213,79,0.1)",color:"var(--warning-text)",border:"1px solid rgba(255,213,79,0.3)",padding:14,fontSize:16,fontWeight:700,borderRadius:10,marginTop:10 }}>💰 Registrar Abono (el cliente no se lleva la ropa hoy)</button>
-                        {entregaResult.phone && entregaResult.status === "listo" && (() => { const rr = orders.find(x => x.id === entregaResult.id) || entregaResult; return <button onClick={() => {
-                          if (yaRecordadoHoy(rr) && !window.confirm("Ya se le envió un recordatorio hoy a este cliente. ¿Enviar otro de todas formas?")) return;
-                          marcarRecordatorio(rr);
-                          window.open(getWhatsAppUrl(negocioPais + entregaResult.phone.replace(/[^0-9]/g, ""), getRandomWaMensaje(entregaResult.client_name, shownOrderNum(entregaResult.order_number))), "lavagest_whatsapp");
-                        }} title="Enviar recordatorio para que recoja las prendas" style={{ ...btn, width:"100%", marginTop:10, background: "linear-gradient(135deg,#25D366,#128C7E)", color: "#fff", padding: 12, fontWeight: 700 }}>🔔 {rr.recordatorio_wa_at ? "Enviar otro recordatorio por WhatsApp" : "Enviar recordatorio por WhatsApp"}</button>; })()}
                       </>
                     )}
 
@@ -3346,24 +3580,9 @@ export default function LavanderiaApp() {
                           const subtotal = its.reduce((s,it) => s + (Math.min(Number(parcialQtys[it.id])||0,it.pendiente))*Number(it.price), 0);
                           return <>
                             <div style={{ background:"rgba(255,138,101,0.08)",border:"1px solid rgba(255,138,101,0.3)",borderRadius:8,padding:"10px 14px",marginBottom:16,display:"flex",justifyContent:"space-between" }}>
-                              <span style={{ color:"var(--text-muted)",fontSize:15 }}>Valor de las prendas que se lleva</span>
+                              <span style={{ color:"var(--text-muted)",fontSize:15 }}>Subtotal a cobrar ahora</span>
                               <span style={{ fontWeight:800,color:"#FF8A65",fontSize:20 }}>${Math.round(subtotal).toLocaleString()}</span>
                             </div>
-                            {(() => {
-                              const dig = String(parcialPago).replace(/\D/g, "");
-                              const pago = dig !== "" ? Number(dig) : subtotal;
-                              const saldoAntes = Math.max(0, Number(entregaResult.price) - getAbonado(entregaResult.id) - getParcialPagado(entregaResult.id));
-                              const saldoDespues = Math.max(0, saldoAntes - pago);
-                              return <div style={{ marginBottom:16 }}>
-                                <label style={{ fontSize:14,color:"var(--text-muted)",display:"block",marginBottom:4,fontWeight:600 }}>💵 ¿CUÁNTO PAGA EL CLIENTE AHORA? (vacío = cobrar el valor de las prendas)</label>
-                                <input inputMode="numeric" placeholder={String(Math.round(subtotal))} value={dig !== "" ? Number(dig).toLocaleString("es-CO") : ""} onChange={e => setParcialPago(e.target.value.replace(/\D/g, ""))} style={{ ...inp, width:"100%", fontSize:20, fontWeight:800 }} />
-                                <div style={{ display:"flex",justifyContent:"space-between",fontSize:14,color:"var(--text-muted)",marginTop:6 }}>
-                                  <span>Saldo de la orden antes: <b>${Math.round(saldoAntes).toLocaleString()}</b></span>
-                                  <span>Saldo después: <b style={{ color:saldoDespues>0?"var(--warning-text)":"#66BB6A" }}>${Math.round(saldoDespues).toLocaleString()}</b></span>
-                                </div>
-                                {pago > saldoAntes && saldoAntes > 0 && <div style={{ fontSize:13,color:"#EF5350",marginTop:4 }}>⚠️ Está pagando más que el saldo de la orden (${Math.round(saldoAntes).toLocaleString()}).</div>}
-                              </div>;
-                            })()}
                             <div style={{ display:"flex",gap:10 }}>
                               <button onClick={() => { setShowParcialForm(false); setParcialQtys({}); }} style={{ ...btn,background:"rgba(255,255,255,0.05)",color:"var(--text-muted)",flex:1,padding:12 }}>‹ Cancelar</button>
                               <button onClick={confirmarEntregaParcial} disabled={savingParcial||subtotal<=0||!parcialPayment} style={{ ...btn,background:"linear-gradient(135deg,#FF8A65,#E64A19)",color:"#fff",flex:2,padding:14,fontSize:16,fontWeight:800,opacity:(savingParcial||subtotal<=0||!parcialPayment)?0.5:1,cursor:(savingParcial||subtotal<=0||!parcialPayment)?"not-allowed":"pointer" }}>{savingParcial?"Guardando...":subtotal<=0?"Ingresa una cantidad primero":!parcialPayment?"Selecciona un método de pago":"📦 Confirmar Entrega Parcial"}</button>
@@ -3392,7 +3611,7 @@ export default function LavanderiaApp() {
                         <div style={{ display:"flex",gap:10 }}>
                           {entregaResult.phone && <button onClick={() => {
                             const msg = `Hola ${entregaResult.client_name}, resumen de tu retiro en ${negocioNombre} (Orden ${shownOrderNum(entregaResult.order_number)}):\n\nSe entregó: ${parcialConfirmedInfo.itemsSummary}\nPagado ahora: $${Math.round(parcialConfirmedInfo.amount).toLocaleString()}\n${!parcialConfirmedInfo.fullyDelivered?`\nPendiente por recoger: ${parcialConfirmedInfo.pendientesSummary}\nSaldo: $${Math.round(parcialConfirmedInfo.saldo).toLocaleString()}`:"\n¡Ya recogiste todo! Gracias por preferirnos."}`;
-                            window.open(getWhatsAppUrl(negocioPais + entregaResult.phone.replace(/[^0-9]/g,""), msg), "lavagest_whatsapp");
+                            openExternal(getWhatsAppUrl(negocioPais + entregaResult.phone.replace(/[^0-9]/g,""), msg));
                           }} style={{ ...btn, background: "linear-gradient(135deg,#25D366,#128C7E)", color: "#fff", flex: 1, padding: 12 }}>📱 Enviar resumen por WhatsApp</button>}
                           <button onClick={() => { setEntregaResult(null); setEntregaResults(null); setEntregaSearch(""); setEntregaConfirmed(false); setParcialConfirmedInfo(null); setEntregaPayment(""); setEntregaSinRecibo(false); setParcialPayment(""); }} style={{ ...btn, background: "rgba(255,255,255,0.05)", color: "var(--text-muted)", flex: 1, padding: 12 }}>🔍 Nueva búsqueda</button>
                         </div>
@@ -3409,16 +3628,9 @@ export default function LavanderiaApp() {
                             </div>
                           ))}
                         </div>
-                        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                          <button onClick={() => printOrderQZ(entregaResult, null, 1)} title="Imprimir recibo" style={{ ...btn, background: "rgba(79,195,247,0.15)", color: "#4FC3F7", flex: "1 1 190px", padding: 12 }}>🖨️ Imprimir recibo</button>
-                          {entregaResult.phone && <button onClick={() => enviarReciboWA(entregaResult)} title="Enviar recibo por WhatsApp" style={{ ...btn, background: "rgba(37,211,102,0.15)", color: "#25D366", flex: "1 1 190px", padding: 12 }}>📱 Enviar recibo por WhatsApp</button>}
-                          {entregaResult.phone && entregaResult.status === "listo" && <button onClick={() => {
-                            const ya = orders.find(x => x.id === entregaResult.id) || entregaResult;
-                            if (yaRecordadoHoy(ya) && !window.confirm("Ya se le envió un recordatorio hoy a este cliente. ¿Enviar otro de todas formas?")) return;
-                            marcarRecordatorio(ya);
-                            const msg = getRandomWaMensaje(entregaResult.client_name, shownOrderNum(entregaResult.order_number));
-                            window.open(getWhatsAppUrl(negocioPais + entregaResult.phone.replace(/[^0-9]/g, ""), msg), "lavagest_whatsapp");
-                          }} title="Enviar recordatorio para que recoja las prendas" style={{ ...btn, background: "linear-gradient(135deg,#25D366,#128C7E)", color: "#fff", flex: "1 1 190px", padding: 12, fontWeight: 700 }}>🔔 {(orders.find(x => x.id === entregaResult.id) || entregaResult).recordatorio_wa_at ? "Enviar otro recordatorio" : "Enviar recordatorio por WhatsApp"}</button>}
+                        <div style={{ display: "flex", gap: 10 }}>
+                          <button onClick={() => printOrderQZ(entregaResult, null, 1)} title="Imprimir recibo" style={{ ...btn, background: "rgba(79,195,247,0.15)", color: "#4FC3F7", flex: 1, padding: 12 }}>🖨️ Imprimir recibo</button>
+                          {entregaResult.phone && <button onClick={() => enviarReciboWA(entregaResult)} title="Enviar recibo por WhatsApp" style={{ ...btn, background: "rgba(37,211,102,0.15)", color: "#25D366", flex: 1, padding: 12 }}>📱 Enviar recibo por WhatsApp</button>}
                           <button onClick={() => marcarSinReciboEImprimir(entregaResult)} title="Imprimir constancia sin recibo" style={{ ...btn, background: "rgba(255,213,79,0.15)", color: "var(--warning-text)", flex: 1, padding: 12 }}>📝 {entregaResult.sin_recibo ? "Reimprimir constancia" : "Marcar sin recibo e imprimir"}</button>
                           <button onClick={() => { setEntregaResult(null); setEntregaResults(null); setEntregaSearch(""); setEntregaConfirmed(false); setEntregaPayment(""); setEntregaSinRecibo(false); }} style={{ ...btn, background: "rgba(255,255,255,0.05)", color: "var(--text-muted)", flex: 1, padding: 12 }}>🔍 Nueva búsqueda</button>
                         </div>
@@ -3433,12 +3645,6 @@ export default function LavanderiaApp() {
           {/* CLIENTS */}
           {tab === "clients" && (
             <div>
-              {!historialCompleto && mesesCarga > 0 && (
-                <div style={{ display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",background:"rgba(79,195,247,0.08)",border:"1px solid rgba(79,195,247,0.25)",borderRadius:10,padding:"8px 14px",marginBottom:12,fontSize:14,color:"var(--text-muted)" }}>
-                  <span>📚 Se muestran los últimos {mesesCarga} meses (y las órdenes viejas sin entregar). Para ver datos más antiguos:</span>
-                  <button onClick={cargarHistorialCompleto} disabled={cargandoHistorial} style={{ ...btn, background:"rgba(79,195,247,0.15)",color:"#4FC3F7",padding:"5px 12px",fontSize:14,opacity:cargandoHistorial?0.6:1 }}>{cargandoHistorial ? "Cargando..." : "Cargar historial completo"}</button>
-                </div>
-              )}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
                 <h2 style={{ margin: 0, fontSize: 25, fontWeight: 800 }}>Clientes</h2>
                 <div style={{ display: "flex", gap: 10 }}>
@@ -3864,12 +4070,6 @@ export default function LavanderiaApp() {
           {/* REPORT */}
           {tab === "report" && (
             <div>
-              {!historialCompleto && mesesCarga > 0 && (
-                <div style={{ display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",background:"rgba(79,195,247,0.08)",border:"1px solid rgba(79,195,247,0.25)",borderRadius:10,padding:"8px 14px",marginBottom:12,fontSize:14,color:"var(--text-muted)" }}>
-                  <span>📚 Se muestran los últimos {mesesCarga} meses (y las órdenes viejas sin entregar). Para ver datos más antiguos:</span>
-                  <button onClick={cargarHistorialCompleto} disabled={cargandoHistorial} style={{ ...btn, background:"rgba(79,195,247,0.15)",color:"#4FC3F7",padding:"5px 12px",fontSize:14,opacity:cargandoHistorial?0.6:1 }}>{cargandoHistorial ? "Cargando..." : "Cargar historial completo"}</button>
-                </div>
-              )}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
                 <h2 style={{ margin: 0, fontSize: 25, fontWeight: 800 }}>Informe del Día</h2>
                 <input type="date" value={filterDate} onChange={e => setFilterDate(e.target.value)} style={{ ...inp, colorScheme: "dark", width: 160 }} />
@@ -4790,16 +4990,6 @@ export default function LavanderiaApp() {
                         <span style={{ fontSize: 12, color: "var(--text-dim)" }}>Si el puente falla, usa la webcam.</span>
                       </div>
                     )}
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
-                      <span style={{ fontSize: 14, color: "var(--text-muted)" }}>Calidad de las fotos:</span>
-                      {CALIDADES_FOTO.map((o, i) => (
-                        <label key={i} onClick={() => { setCalidadFoto(i); try { localStorage.setItem("calidadFoto", String(i)); } catch {} }} style={{ display:"flex",alignItems:"center",gap:6,cursor:"pointer",background:calidadFoto===i?"rgba(255,138,101,0.12)":"rgba(255,255,255,0.04)",border:`1px solid ${calidadFoto===i?"rgba(255,138,101,0.5)":"rgba(255,255,255,0.1)"}`,borderRadius:8,padding:"6px 12px" }}>
-                          <input type="radio" checked={calidadFoto===i} readOnly style={{ accentColor:"#FF8A65" }} />
-                          <span style={{ fontSize:13,color:calidadFoto===i?"#FF8A65":"var(--text-muted)" }}>{o.nombre} <span style={{ opacity:0.7 }}>({o.kb} por foto)</span></span>
-                        </label>
-                      ))}
-                    </div>
-                    <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 10 }}>A mayor calidad la foto se ve más nítida pero pesa más y llena antes el almacenamiento de Supabase. Aplica a las fotos nuevas (manuales y automáticas) de este computador. Si usas la cámara de seguridad, la nitidez también depende de la resolución configurada en el DVR.</div>
                     <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 10 }}>Al dar "Guardar e Imprimir" toma la foto de quien deja la ropa, y al confirmar una entrega toma la de quien la retira. Cada foto pesa unos 20 KB y queda ligada al número de orden. Se ven en el detalle de la orden en Entregas y en esta galería.</div>
                     <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
                       <span style={{ fontSize: 14, color: "var(--text-muted)" }}>Fotos automáticas: borrar de la nube después de</span>
@@ -4863,11 +5053,11 @@ export default function LavanderiaApp() {
                     {galeriaMedia.map(m => (
                       <div key={m.id} style={{ position: "relative", outline: galeriaSel.includes(m.id) ? "3px solid #EF5350" : "none", borderRadius: 10 }}>
                         {isAdmin && <input type="checkbox" checked={galeriaSel.includes(m.id)} onChange={() => setGaleriaSel(prev => prev.includes(m.id) ? prev.filter(x => x !== m.id) : [...prev, m.id])} style={{ position: "absolute", top: 6, left: 6, width: 20, height: 20, zIndex: 2, cursor: "pointer", accentColor: "#EF5350" }} />}
-                        <a href={m.url} target="_blank" rel="noreferrer" style={{ display: "block" }}>
+                        <a href={RUNS_IN_TAURI ? undefined : m.url} target="_blank" rel="noreferrer" style={{ display: "block" }}>
                           {m.type === "photo" ? (
                             <img src={m.url} alt="" style={{ width: 110, height: 110, objectFit: "cover", borderRadius: 10, border: "1px solid var(--border)" }} />
                           ) : (
-                            <div style={{ width: 110, height: 110, borderRadius: 10, border: "1px solid var(--border)", background: "var(--bg-surface)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 36 }}>🎬</div>
+                            RUNS_IN_TAURI ? <video src={m.url} controls style={{ width: 110, height: 110, objectFit: "cover", borderRadius: 10, border: "1px solid var(--border)" }} /> : <div style={{ width: 110, height: 110, borderRadius: 10, border: "1px solid var(--border)", background: "var(--bg-surface)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 36 }}>🎬</div>
                           )}
                           <div style={{ position: "absolute", bottom: 4, left: 4, right: 4, background: "rgba(0,0,0,0.7)", borderRadius: 6, padding: "2px 6px", fontSize: 11, color: "#fff", textAlign: "center" }}>
                             {etiquetaFotoAuto(m) ? etiquetaFotoAuto(m) + " · " : ""}{shownOrderNum(m.order_number)||"sin orden"}
@@ -4946,7 +5136,7 @@ export default function LavanderiaApp() {
                                   <td style={{ padding: "6px 10px", textAlign: "right", fontWeight: 700 }}>{r.item.quantity}</td>
                                   <td style={{ padding: "6px 10px", color: "var(--text-muted)" }}>{r.order.date}</td>
                                   <td style={{ padding: "6px 10px" }}>{r.order.phone && r.order.status === "listo" && (
-                                    <a href={getWhatsAppUrl(negocioPais + r.order.phone.replace(/[^0-9]/g, ""), getRandomWaMensaje(r.order.client_name, shownOrderNum(r.order.order_number)))} target="lavagest_whatsapp" rel="noreferrer" title="Enviar recordatorio por WhatsApp" onClick={() => marcarRecordatorio(r.order)} style={{ ...btn, background: "rgba(37,211,102,0.15)", color: "#25D366", padding: "4px 8px", fontSize: 13, textDecoration: "none", display: "inline-block", borderRadius: 8, border: "1px solid rgba(37,211,102,0.3)" }}>📱 WA</a>
+                                    <a href={getWhatsAppUrl(negocioPais + r.order.phone.replace(/[^0-9]/g, ""), getRandomWaMensaje(r.order.client_name, shownOrderNum(r.order.order_number)))} target="lavagest_whatsapp" rel="noreferrer" onClick={(e) => { if (RUNS_IN_TAURI) { e.preventDefault(); openExternal(e.currentTarget.href); } }} title="Enviar recordatorio por WhatsApp" style={{ ...btn, background: "rgba(37,211,102,0.15)", color: "#25D366", padding: "4px 8px", fontSize: 13, textDecoration: "none", display: "inline-block", borderRadius: 8, border: "1px solid rgba(37,211,102,0.3)" }}>📱 WA</a>
                                   )}</td>
                                 </tr>
                               ))}
@@ -5032,7 +5222,7 @@ export default function LavanderiaApp() {
                               <td style={{ padding:"10px 12px",color:"var(--text-muted)",fontSize:14 }}>{o.date}</td>
                               <td style={{ padding:"10px 12px",fontSize:14 }}><span style={{ color:isLate?"#EF5350":isFuture?"var(--text-dim)":"#66BB6A",fontWeight:isLate||!isFuture?700:400 }} title={isFuture?"Todavía no llega la fecha prometida de entrega":""}>{isLate?"⚠️ ":isFuture?"⏳ ":"✅ "}{o.delivery_date||"—"}</span></td>
                               <td style={{ padding:"10px 12px",textAlign:"center" }}><span style={{ fontWeight:700,color:daysIn>7?"#EF5350":daysIn>3?"var(--warning-text)":"var(--text-muted)",fontSize:15 }}>{daysIn}d</span></td>
-                              <td style={{ padding:"8px 10px" }}>{o.phone&&o.status==="listo"&&(<a href={getWhatsAppUrl(negocioPais+o.phone.replace(/[^0-9]/g,""), getRandomWaMensaje(o.client_name, shownOrderNum(o.order_number)))} target="lavagest_whatsapp" rel="noreferrer" title={o.recordatorio_wa_at ? textoRecordatorio(o) : "Enviar WhatsApp"} onClick={(e)=>{ if(isFuture && !window.confirm(`La fecha de entrega prometida de ${o.client_name} (${o.delivery_date}) todavía no llega. ¿Seguro que quieres enviarle el recordatorio de todas formas?`)) { e.preventDefault(); return; } if(yaRecordadoHoy(o) && !window.confirm("Ya se le envió un recordatorio hoy. ¿Enviar otro?")) { e.preventDefault(); return; } marcarRecordatorio(o); }} style={{ ...btn,background:"rgba(37,211,102,0.15)",color:"#25D366",padding:"4px 8px",fontSize:13,textDecoration:"none",display:"inline-block",borderRadius:8,border:"1px solid rgba(37,211,102,0.3)" }}>📱 WA</a>)}{o.recordatorio_wa_at&&<div title={textoRecordatorio(o)} style={{ fontSize:11,color:"var(--warning-text)",marginTop:3,fontWeight:700,whiteSpace:"nowrap" }}>🔔 {new Date(o.recordatorio_wa_at).toLocaleDateString("es-CO",{day:"2-digit",month:"short"})}{(Number(o.recordatorio_wa_count)||1)>1?` ×${o.recordatorio_wa_count}`:""}</div>}</td>
+                              <td style={{ padding:"8px 10px" }}>{o.phone&&o.status==="listo"&&(<a href={getWhatsAppUrl(negocioPais+o.phone.replace(/[^0-9]/g,""), getRandomWaMensaje(o.client_name, shownOrderNum(o.order_number)))} target="lavagest_whatsapp" rel="noreferrer" title="Enviar WhatsApp" onClick={(e)=>{ if(isFuture && !window.confirm(`La fecha de entrega prometida de ${o.client_name} (${o.delivery_date}) todavía no llega. ¿Seguro que quieres enviarle el recordatorio de todas formas?`)) { e.preventDefault(); return; } if (RUNS_IN_TAURI) { e.preventDefault(); openExternal(e.currentTarget.href); } }} style={{ ...btn,background:"rgba(37,211,102,0.15)",color:"#25D366",padding:"4px 8px",fontSize:13,textDecoration:"none",display:"inline-block",borderRadius:8,border:"1px solid rgba(37,211,102,0.3)" }}>📱 WA</a>)}</td>
                             </tr>;
                           })}</tbody>
                         </table>
@@ -5357,23 +5547,6 @@ export default function LavanderiaApp() {
                     <input style={{ ...inp, borderColor: "rgba(79,195,247,0.3)" }} value={nombreImpresora} onChange={e => setNombreImpresora(e.target.value)} placeholder="Ej: BIXOLON SRP-330II" />
                     <div style={{ fontSize: 13, color: "var(--text-dim)", marginTop: 4 }}>Debe coincidir exactamente con el nombre en Windows → Dispositivos e impresoras</div>
                   </div>
-                  <div style={{ gridColumn: "span 2", background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: 10, padding: 12 }}>
-                    <label style={{ fontSize: 13, color: "var(--text-muted)", display: "block", marginBottom: 6 }}>🔐 FIRMA DE IMPRESIÓN SIN INTERNET (este computador)</label>
-                    <div style={{ fontSize: 13, color: llaveLocalOk ? "#66BB6A" : "var(--warning-text)", marginBottom: 8, fontWeight: 600 }}>{llaveLocalOk ? "✅ La llave está guardada en este computador: imprime con o sin internet." : "⚠️ Sin llave en este computador: si se va el internet, QZ Tray no imprime."}</div>
-                    {!llaveLocalOk && <>
-                      <textarea value={llaveTexto} onChange={e => setLlaveTexto(e.target.value)} placeholder={"Pega aquí el contenido completo del archivo private-key.pem (desde -----BEGIN PRIVATE KEY----- hasta -----END PRIVATE KEY-----)"} rows={4} style={{ ...inp, fontFamily: "monospace", fontSize: 12, width: "100%", boxSizing: "border-box" }} />
-                      <button onClick={async () => {
-                        try {
-                          localStorage.setItem("qzLocalKey", llaveTexto.trim());
-                          await qzFirmarLocal("prueba");
-                          setLlaveLocalOk(true); setLlaveTexto("");
-                          alert("✅ Llave guardada en este computador. Desde ahora imprime también sin internet.");
-                        } catch (e) { try { localStorage.removeItem("qzLocalKey"); } catch {} setLlaveLocalOk(false); alert("❌ La llave no es válida: " + e.message); }
-                      }} disabled={!llaveTexto.trim()} style={{ ...btn, marginTop: 8, background: "rgba(102,187,106,0.15)", color: "#66BB6A", padding: "7px 14px", fontSize: 13, fontWeight: 700, opacity: llaveTexto.trim() ? 1 : 0.5 }}>💾 Guardar llave en este computador</button>
-                    </>}
-                    {llaveLocalOk && <button onClick={() => { if (!window.confirm("¿Quitar la llave de este computador? Sin ella, no imprimirá cuando no haya internet.")) return; try { localStorage.removeItem("qzLocalKey"); } catch {} setLlaveLocalOk(false); }} style={{ ...btn, background: "rgba(239,83,80,0.12)", color: "#EF5350", padding: "6px 12px", fontSize: 13 }}>Quitar llave de este computador</button>}
-                    <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 8 }}>Se hace una sola vez por computador. La llave se guarda solo en este navegador y no se sube a ninguna parte. Es la misma llave (private-key.pem) que usa el servidor para firmar.</div>
-                  </div>
                   <div>
                     <label style={{ fontSize: 13, color: "var(--text-muted)", display: "block", marginBottom: 4 }}>↔️ ANCHO DEL RECIBO (caracteres por línea)</label>
                     <input type="number" min={28} max={64} style={{ ...inp, borderColor: "rgba(79,195,247,0.3)" }} value={anchoRecibo} onChange={e => { const v = Number(e.target.value)||42; setAnchoRecibo(v); try { localStorage.setItem("anchoRecibo", String(v)); } catch {} }} />
@@ -5397,25 +5570,6 @@ export default function LavanderiaApp() {
                       <span style={{ fontSize:20,fontWeight:800,color:"#FF8A65",minWidth:28,textAlign:"center" }}>{numeroOrdenTamanoLab || "="}</span>
                       <button onClick={() => { const v = Math.min(8, numeroOrdenTamanoLab+1); setNumeroOrdenTamanoLab(v); try { localStorage.setItem("numeroOrdenTamanoLab", String(v)); } catch {} }} disabled={numeroOrdenTamanoLab>=8} style={{ ...btn, width:36,height:36,padding:0,fontSize:18,fontWeight:800,background:"rgba(255,138,101,0.15)",color:"#FF8A65",opacity:numeroOrdenTamanoLab>=8?0.4:1 }}>+</button>
                       <span style={{ fontSize:13,color:"var(--text-dim)" }}>aplica a la 2ª copia al crear la orden (la 1ª es la del cliente)</span>
-                    </div>
-                    <label style={{ fontSize: 13, color: "var(--text-muted)", display: "block", marginTop: 14, marginBottom: 4 }}>📚 MESES DE HISTORIAL QUE SE DESCARGAN AL ABRIR EL PROGRAMA (0 = todo; menos meses = menos consumo de Supabase)</label>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-                      <input type="number" min="0" max="60" value={mesesCarga} onChange={e => { const v = Math.max(0, Math.min(60, Number(e.target.value) || 0)); setMesesCarga(v); try { localStorage.setItem("mesesCarga", String(v)); } catch {} }} style={{ ...inp, width: 80, padding: "6px 8px" }} />
-                      <span style={{ fontSize: 13, color: "var(--text-dim)" }}>Se aplica la próxima vez que se abra o se recargue el programa. Las órdenes sin entregar siempre se cargan.</span>
-                    </div>
-                    <label style={{ fontSize: 13, color: "var(--text-muted)", display: "block", marginTop: 14, marginBottom: 4 }}>🧮 TAMAÑO DEL TOTAL DE PRENDAS ("No. Piezas") EN EL RECIBO (1 a 8, "=" como estaba)</label>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-                      <button onClick={() => { const v = Math.max(0, piezasTamano-1); setPiezasTamano(v); try { localStorage.setItem("piezasTamano", String(v)); } catch {} }} disabled={piezasTamano<=0} style={{ ...btn, width:36,height:36,padding:0,fontSize:18,fontWeight:800,background:"rgba(102,187,106,0.15)",color:"#66BB6A" }}>−</button>
-                      <span style={{ fontSize:20,fontWeight:800,color:"#66BB6A",minWidth:28,textAlign:"center" }}>{piezasTamano || "="}</span>
-                      <button onClick={() => { const v = Math.min(8, piezasTamano+1); setPiezasTamano(v); try { localStorage.setItem("piezasTamano", String(v)); } catch {} }} disabled={piezasTamano>=8} style={{ ...btn, width:36,height:36,padding:0,fontSize:18,fontWeight:800,background:"rgba(102,187,106,0.15)",color:"#66BB6A" }}>+</button>
-                      <span style={{ fontSize:13,color:"var(--text-dim)" }}>imprime una prueba después de cada cambio</span>
-                    </div>
-                    <label style={{ fontSize: 13, color: "var(--text-muted)", display: "block", marginTop: 14, marginBottom: 4 }}>📝 TAMAÑO DE LAS OBSERVACIONES EN EL RECIBO (1 a 8, "=" letra pequeña como estaba)</label>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-                      <button onClick={() => { const v = Math.max(0, obsTamano-1); setObsTamano(v); try { localStorage.setItem("obsTamano", String(v)); } catch {} }} disabled={obsTamano<=0} style={{ ...btn, width:36,height:36,padding:0,fontSize:18,fontWeight:800,background:"rgba(255,213,79,0.15)",color:"#FFD54F" }}>−</button>
-                      <span style={{ fontSize:20,fontWeight:800,color:"#FFD54F",minWidth:28,textAlign:"center" }}>{obsTamano || "="}</span>
-                      <button onClick={() => { const v = Math.min(8, obsTamano+1); setObsTamano(v); try { localStorage.setItem("obsTamano", String(v)); } catch {} }} disabled={obsTamano>=8} style={{ ...btn, width:36,height:36,padding:0,fontSize:18,fontWeight:800,background:"rgba(255,213,79,0.15)",color:"#FFD54F" }}>+</button>
-                      <span style={{ fontSize:13,color:"var(--text-dim)" }}>1 = normal, 2 = el doble, etc.</span>
                     </div>
                     <label style={{ fontSize: 13, color: "var(--text-muted)", display: "block", marginTop: 14, marginBottom: 6 }}>⌨️ ORDEN DE LOS CAMPOS AL DIGITAR LAS PRENDAS (Nueva orden)</label>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
@@ -5750,7 +5904,7 @@ export default function LavanderiaApp() {
                       if(claveNueva!==claveConfirm){alert("❌ Las claves nuevas no coinciden");return;}
                       const claveDB=await getClave();
                       if(claveActual!==claveDB){alert("❌ La clave actual es incorrecta");return;}
-                      await fetch(`${SUPABASE_URL}/rest/v1/config?key=eq.admin_clave`,{method:"PATCH",headers:{apikey:SUPABASE_KEY,Authorization:`Bearer ${SUPABASE_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({value:claveNueva})});
+                      await db.setConfig("admin_clave", claveNueva);
                       setClaveActual("");setClaveNueva("");setClaveConfirm("");setShowCambiarClave(false);
                       alert("✅ Clave cambiada correctamente");
                     }} style={{ ...btn, background: "linear-gradient(135deg,#FFD54F,#F57F17)", color: "#000", padding: 12, fontWeight: 800, maxWidth: 300 }}>💾 Guardar nueva clave</button>
@@ -5762,6 +5916,122 @@ export default function LavanderiaApp() {
                   <h3 style={{ margin: "0 0 6px", fontSize: 18, color: "#4FC3F7" }}>🗂 Orden Manual / Histórica</h3>
                   <p style={{ margin: "0 0 16px", fontSize: 15, color: "var(--text-muted)" }}>Para casos especiales: un recibo viejo que se escapó de la migración, un cliente que llega con un ticket del sistema anterior, etc. Escribes tú el número de recibo y la fecha real — no se genera automático.</p>
                   <button onClick={() => { setShowManualOrder(true); setTimeout(() => { manualOrderNumberRef.current?.focus(); }, 50); }} style={{ ...btn, background: "rgba(79,195,247,0.15)", color: "#4FC3F7", border: "1px solid rgba(79,195,247,0.4)", padding: "10px 18px", fontWeight: 700 }}>+ Crear orden manual</button>
+                </div>
+              )}
+              {RUNS_IN_TAURI && isAdmin && (
+                <div style={{ marginTop: 20, ...card, border: "1px solid rgba(255,213,79,0.4)" }}>
+                  <h3 style={{ margin: "0 0 6px", fontSize: 18, color: "#FFD54F" }}>🔐 Licencia</h3>
+                  <p style={{ margin: "0 0 12px", fontSize: 15, color: "var(--text-muted)" }}>
+                    {licenseInfo?.licensed
+                      ? "✅ Licencia activa en este equipo."
+                      : licenseInfo?.trial_expires_at
+                        ? `⏰ Período de prueba hasta el ${licenseInfo.trial_expires_at}${licenseInfo.days_left != null ? ` (${licenseInfo.days_left} día${licenseInfo.days_left !== 1 ? "s" : ""} restante${licenseInfo.days_left !== 1 ? "s" : ""})` : ""}.`
+                        : "Sin límite de prueba en este equipo."}
+                  </p>
+                  <details>
+                    <summary style={{ cursor: "pointer", fontSize: 14, color: "var(--text-dim)" }}>Opciones del proveedor</summary>
+                    <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 10, maxWidth: 360 }}>
+                      <input type="password" value={licCode} onChange={e => setLicCode(e.target.value)} placeholder="Código del proveedor" style={inp} />
+                      <button onClick={() => licenseAction("activate")} disabled={licBusy} style={{ ...btn, background: "linear-gradient(135deg,#66BB6A,#2E7D32)", color: "#fff", fontWeight: 700 }}>{licBusy ? "Verificando..." : "🔑 Activar licencia (quitar prueba)"}</button>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <input type="number" value={licDays} onChange={e => setLicDays(e.target.value)} style={{ ...inp, width: 80 }} />
+                        <button onClick={() => licenseAction("trial")} disabled={licBusy} style={{ ...btn, flex: 1, background: "rgba(255,213,79,0.15)", color: "#FFD54F", border: "1px solid rgba(255,213,79,0.4)", fontWeight: 700 }}>Iniciar / extender prueba (días)</button>
+                      </div>
+                    </div>
+                  </details>
+                </div>
+              )}
+              {RUNS_IN_TAURI && isAdmin && (
+                <div style={{ marginTop: 20, ...card, border: "1px solid rgba(102,187,106,0.4)" }}>
+                  <h3 style={{ margin: "0 0 6px", fontSize: 18, color: "#66BB6A" }}>💾 Respaldo de datos</h3>
+                  <p style={{ margin: "0 0 16px", fontSize: 15, color: "var(--text-muted)" }}>Como esta versión guarda todo en este PC, es buena idea hacer una copia de vez en cuando (a una USB, una carpeta de Google Drive, etc.) por si el equipo falla. Elige dónde guardarla — la app no borra ni mueve nada, solo copia.</p>
+                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+                    <button onClick={async () => {
+                      try {
+                        const destino = await invoke("backup_database");
+                        alert("✅ Respaldo guardado en:\n" + destino);
+                      } catch (e) {
+                        if (e && String(e).toLowerCase().includes("cancel")) return;
+                        alert("❌ No se pudo hacer el respaldo: " + e);
+                      }
+                    }} style={{ ...btn, background: "linear-gradient(135deg,#66BB6A,#2E7D32)", color: "#fff", padding: "10px 18px", fontWeight: 700 }}>💾 Hacer respaldo ahora</button>
+                    <button onClick={async () => {
+                      if (!window.confirm("⚠️ Esto va a REEMPLAZAR todos los datos actuales (órdenes, clientes, todo) por los del respaldo que elijas.\n\n¿Seguro que quieres continuar?")) return;
+                      try {
+                        await invoke("restore_database");
+                        alert("✅ Datos restaurados correctamente.\n\nCierra y vuelve a abrir la app para ver los datos restaurados.");
+                      } catch (e) {
+                        if (e && String(e).toLowerCase().includes("cancel")) return;
+                        alert("❌ No se pudo restaurar: " + e);
+                      }
+                    }} style={{ ...btn, background: "rgba(239,83,80,0.15)", color: "#EF5350", border: "1px solid rgba(239,83,80,0.4)", padding: "10px 18px", fontWeight: 700 }}>♻️ Restaurar desde un respaldo</button>
+                  </div>
+                </div>
+              )}
+              {isAdmin && !RUNS_IN_TAURI && (
+                <div style={{ marginTop: 20, ...card }}>
+                  <h3 style={{ margin: "0 0 6px", fontSize: 18, color: "#66BB6A" }}>📤 Exportar inventario completo (para migrar)</h3>
+                  <p style={{ margin: "0 0 12px", fontSize: 14, color: "var(--text-muted)" }}>
+                    Genera un archivo .json con todas las órdenes pendientes, con el detalle de prendas, abonos y entregas parciales, más clientes y agencias. Sirve para cargarlo en la versión de escritorio (Configuración → Importar). No hace consultas extra al servidor.
+                  </p>
+                  <button onClick={exportMigracion} style={{ ...btn, background: "linear-gradient(135deg,#66BB6A,#388E3C)", color: "#fff", padding: "10px 16px" }}>📤 Exportar inventario completo</button>
+                </div>
+              )}
+              {isAdmin && (
+                <div style={{ marginTop: 20, ...card }}>
+                  <h3 style={{ margin: "0 0 6px", fontSize: 18, color: "#4FC3F7" }}>📥 Importar órdenes (CSV o migración)</h3>
+                  <p style={{ margin: "0 0 12px", fontSize: 14, color: "var(--text-muted)" }}>
+                    Para migrar desde un cuaderno, otro programa o desde otra instalación de LavaGest (archivo <strong>.json</strong> de "Exportar inventario completo", que trae el detalle de prendas, abonos y entregas parciales). Para CSV, columnas: <strong># Orden, Cliente, Telefono, Servicio, Prendas, Valor, Estado, F. Ingreso, F. Entrega</strong> (el mismo formato que exporta el Inventario). Se conserva el número de recibo y las repetidas se omiten. Haz un respaldo antes.
+                  </p>
+                  <input type="file" accept=".csv,.json,text/csv,application/json" disabled={importing} onChange={e => { readImportFile(e.target.files?.[0]); e.target.value = ""; }} style={{ ...inp, fontSize: 14 }} />
+                  {importData && (
+                    <div style={{ marginTop: 14 }}>
+                      <div style={{ fontSize: 14, marginBottom: 8 }}><strong>{importData.fileName}</strong></div>
+                      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+                        {[
+                          ["Filas", importData.stats.total, "var(--text)"],
+                          ["A importar", importData.stats.ok, "#66BB6A"],
+                          ["Ya existen", importData.stats.dup, "#FFB74D"],
+                          ["Con error", importData.stats.err, "#EF5350"],
+                          ["Clientes nuevos", importData.stats.newClients, "#4FC3F7"],
+                          ["Prendas", importData.stats.garments, "var(--text)"],
+                          ...(importData.stats.items !== undefined ? [["Líneas de detalle", importData.stats.items, "var(--text)"]] : []),
+                          ["Valor", fmtCOP ? fmtCOP(importData.stats.value) : importData.stats.value, "var(--text)"],
+                        ].map(([l, v, c]) => (
+                          <div key={l} style={{ background: "var(--bg-surface)", borderRadius: 10, padding: "8px 12px", minWidth: 90 }}>
+                            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{l}</div>
+                            <div style={{ fontSize: 18, fontWeight: 800, color: c }}>{v}</div>
+                          </div>
+                        ))}
+                      </div>
+                      {importData.stats.warn > 0 && <div style={{ fontSize: 13, color: "#FFB74D", marginBottom: 8 }}>⚠️ {importData.stats.warn} órdenes con aviso (teléfono raro o sin valor). Se importan igual.</div>}
+                      <div style={{ overflowX: "auto", maxHeight: 220, border: "1px solid var(--border)", borderRadius: 8 }}>
+                        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                          <thead><tr style={{ textAlign: "left", color: "var(--text-muted)" }}>{["Orden", "Cliente", "Teléfono", "Prendas", "Valor", "Ingreso", "Estado"].map(h => <th key={h} style={{ padding: "6px 8px" }}>{h}</th>)}</tr></thead>
+                          <tbody>
+                            {importData.rows.filter(r => r.state !== "ok" || r.warnings.length).concat(importData.rows.filter(r => r.state === "ok" && !r.warnings.length)).slice(0, 12).map(r => (
+                              <tr key={r.line} style={{ borderTop: "1px solid var(--border)" }}>
+                                <td style={{ padding: "5px 8px" }}>{r.num || "—"}</td>
+                                <td style={{ padding: "5px 8px" }}>{r.client || "—"}</td>
+                                <td style={{ padding: "5px 8px" }}>{r.phone || "—"}</td>
+                                <td style={{ padding: "5px 8px" }}>{r.garments}</td>
+                                <td style={{ padding: "5px 8px" }}>{r.price}</td>
+                                <td style={{ padding: "5px 8px" }}>{r.date}</td>
+                                <td style={{ padding: "5px 8px", color: r.state === "ok" ? (r.warnings.length ? "#FFB74D" : "#66BB6A") : "#EF5350" }}>{r.state === "ok" ? (r.warnings.join(", ") || "OK") : r.state}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--text-muted)", margin: "6px 0 12px" }}>Vista previa: primero las filas con aviso o error.</div>
+                      <div style={{ display: "flex", gap: 10 }}>
+                        <button onClick={runImport} disabled={importing || importData.stats.ok === 0} style={{ ...btn, background: "linear-gradient(135deg,#4FC3F7,#0288D1)", color: "#fff", padding: "10px 16px", opacity: importing || importData.stats.ok === 0 ? 0.5 : 1 }}>
+                          {importing ? importProgress || "Importando…" : `📥 Importar ${importData.stats.ok} órdenes`}
+                        </button>
+                        <button onClick={() => setImportData(null)} disabled={importing} style={{ ...btn, background: "transparent", color: "var(--text-muted)", border: "1px solid var(--border)", padding: "10px 16px" }}>Cancelar</button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
               <div style={{ marginTop: 20, ...card, border: "1px solid rgba(239,83,80,0.4)" }}>
@@ -5783,19 +6053,11 @@ export default function LavanderiaApp() {
                       const pwd = await askClave("Clave para cambiar consecutivo:");
                       if (pwd !== clave) { if (pwd !== null) alert("❌ Clave incorrecta"); return; }
                       if (!window.confirm(`¿Iniciar el consecutivo en S${String(Number(nuevoConsecutivo)).padStart(6,"0")}?`)) return;
-                      await fetch(`${SUPABASE_URL}/rest/v1/rpc/reset_order_seq`, {
-                        method: "POST",
-                        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
-                        body: JSON.stringify({})
-                      });
+                      await db.rpc("reset_order_seq");
                       // Advance sequence to desired number
                       const target = Number(nuevoConsecutivo) - 1;
                       if (target > 0) {
-                        await fetch(`${SUPABASE_URL}/rest/v1/rpc/set_order_seq`, {
-                          method: "POST",
-                          headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
-                          body: JSON.stringify({ val: target })
-                        });
+                        await db.rpc("set_order_seq", { val: target });
                       }
                       alert(`✅ Consecutivo actualizado. La próxima orden será S${String(Number(nuevoConsecutivo)).padStart(6,"0")}.`);
                       setNuevoConsecutivo("");
@@ -6060,7 +6322,7 @@ export default function LavanderiaApp() {
                           if(existing){await db.patch("clients",existing.id,{total_orders:(existing.total_orders||0)+1});setClients(prev=>prev.map(c=>c.id===existing.id?{...c,total_orders:(c.total_orders||0)+1}:c));}
                           else if(newOrder.client_name){const nc=await db.post("clients",{name:newOrder.client_name,phone:newOrder.phone,email:"",total_orders:1});if(Array.isArray(nc))setClients(prev=>[nc[0],...prev]);}
                         }
-                        await loadDataLigero();
+                        await loadData();
                         const freshOrders=await db.get("orders");
                         const freshOrder=Array.isArray(freshOrders)?freshOrders.find(ord=>ord.id===orderId):null;
                         const freshItems=await db.get("order_items",`&order_id=eq.${orderId}`);
@@ -6171,7 +6433,7 @@ export default function LavanderiaApp() {
                     const phone = (o.phone||"").replace(/[^0-9]/g,"");
                     const partes = ["Hola " + o.client_name + ", adjunto su recibo de " + negocioNombre + ".","Orden: " + shownOrderNum(o.order_number),"Total: $" + Math.round(Number(o.price)),"Entrega: " + (o.delivery_date||""),"Gracias por preferirnos!"];
                     const msg = partes.join(String.fromCharCode(10));
-                    window.open(getWhatsAppUrl(negocioPais + phone, msg), "lavagest_whatsapp");
+                    openExternal(getWhatsAppUrl(negocioPais + phone, msg));
                     await db.patch("orders", o.id, { recibo_enviado: "whatsapp" });
                     setOrders(prev => prev.map(ord => ord.id === o.id ? { ...ord, recibo_enviado: "whatsapp" } : ord));
                   }} style={{ ...btn,background:"linear-gradient(135deg,#25D366,#128C7E)",color:"#fff",padding:14,fontSize:16,fontWeight:700,display:"flex",alignItems:"center",justifyContent:"center",gap:8 }}>
